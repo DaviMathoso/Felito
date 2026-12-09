@@ -4,7 +4,9 @@ declare(strict_types=1);
 namespace App\Services;
 
 use App\Core\Database;
+use App\Core\Money;
 use DomainException;
+use PDO;
 use Throwable;
 
 final class StockService
@@ -107,5 +109,144 @@ final class StockService
             if ($pdo->inTransaction()) $pdo->rollBack();
             throw $error;
         }
+    }
+
+    public function registerProduction(string $batchNo, int $productId, int $quantity, string $producedOn, string $costInput, int $adminId, ?int $orderItemId): void
+    {
+        $batchNo = trim($batchNo);
+        $validDate = \DateTimeImmutable::createFromFormat('!Y-m-d', $producedOn);
+        $cost = Money::parse($costInput);
+        if ($batchNo === '' || mb_strlen($batchNo) > 40) throw new DomainException('Informe o número do lote.');
+        if ($productId < 1) throw new DomainException('Selecione o sabor e o tamanho do pote.');
+        if ($quantity < 1 || $quantity > 999999) throw new DomainException('Informe a quantidade de potes produzidos.');
+        if (!$validDate || $validDate->format('Y-m-d') !== $producedOn) throw new DomainException('Informe a data da produção.');
+        if ($cost === null || $cost < 0) throw new DomainException('Informe o custo da produção.');
+
+        $pdo = Database::pdo();
+        $pdo->beginTransaction();
+        try {
+            $find = $pdo->prepare('SELECT id, name, size_label FROM products WHERE id = ? FOR UPDATE');
+            $find->execute([$productId]);
+            $product = $find->fetch();
+            if (!$product) throw new DomainException('Sabor não encontrado.');
+
+            $insert = $pdo->prepare('INSERT INTO production_batches (batch_no, product_id, quantity, produced_on, production_cost, admin_user_id) VALUES (?, ?, ?, ?, ?, ?)');
+            $insert->execute([$batchNo, $productId, $quantity, $producedOn, number_format($cost, 2, '.', ''), $adminId]);
+            $batchId = (int) $pdo->lastInsertId();
+            $pdo->prepare('UPDATE products SET stock_qty = stock_qty + ? WHERE id = ?')->execute([$quantity, $productId]);
+            $pdo->prepare("INSERT INTO stock_movements (product_id, admin_user_id, movement_type, quantity_delta, reason) VALUES (?, ?, 'entry', ?, ?)")
+                ->execute([$productId, $adminId, $quantity, "Produção do lote $batchNo"]);
+
+            if ($orderItemId) $this->allocateLocked($pdo, $batchId, $orderItemId, $quantity, $adminId);
+            $pdo->commit();
+        } catch (Throwable $error) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            throw $error;
+        }
+    }
+
+    public function linkBatch(int $batchId, int $orderItemId, int $quantity, int $adminId): void
+    {
+        if ($batchId < 1 || $orderItemId < 1 || $quantity < 1) throw new DomainException('Escolha o lote, o item da encomenda e a quantidade.');
+        $pdo = Database::pdo();
+        $pdo->beginTransaction();
+        try {
+            $this->allocateLocked($pdo, $batchId, $orderItemId, $quantity, $adminId);
+            $pdo->commit();
+        } catch (Throwable $error) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            throw $error;
+        }
+    }
+
+    public function stockValue(): array
+    {
+        $rows = Database::pdo()->query(
+            'SELECT name, size_label, stock_qty, price, ROUND(stock_qty * price, 2) AS stored_value
+             FROM products ORDER BY name, size_label'
+        )->fetchAll();
+        $total = 0.0;
+        foreach ($rows as $row) $total += (float) $row['stored_value'];
+        return ['rows' => $rows, 'total' => $total];
+    }
+
+    public function traceability(): array
+    {
+        return Database::pdo()->query(
+            'SELECT b.batch_no, b.produced_on, b.quantity AS batch_qty, p.name AS product_name, p.size_label,
+                    l.quantity AS linked_qty, l.reversed_at, o.id AS order_id, u.name AS customer_name, u.email AS customer_email, u.phone AS customer_phone
+             FROM production_batches b
+             JOIN products p ON p.id = b.product_id
+             LEFT JOIN order_batch_links l ON l.batch_id = b.id
+             LEFT JOIN orders o ON o.id = l.order_id
+             LEFT JOIN users u ON u.id = o.user_id
+             ORDER BY b.produced_on DESC, b.id DESC, l.id DESC
+             LIMIT 80'
+        )->fetchAll();
+    }
+
+    public function openBatches(): array
+    {
+        return Database::pdo()->query(
+            'SELECT b.id, b.batch_no, b.produced_on, b.product_id, b.quantity, p.name AS product_name, p.size_label,
+                    b.quantity - COALESCE((SELECT SUM(l.quantity) FROM order_batch_links l WHERE l.batch_id = b.id AND l.reversed_at IS NULL), 0) AS remaining
+             FROM production_batches b
+             JOIN products p ON p.id = b.product_id
+             HAVING remaining > 0
+             ORDER BY b.produced_on DESC, b.id DESC'
+        )->fetchAll();
+    }
+
+    public function waitingPreorders(): array
+    {
+        return Database::pdo()->query(
+            "SELECT oi.id AS item_id, oi.order_id, oi.product_id, oi.product_name, oi.size_label, oi.quantity, oi.deducted_qty,
+                    u.name AS customer_name
+             FROM order_items oi
+             JOIN orders o ON o.id = oi.order_id
+             JOIN users u ON u.id = o.user_id
+             WHERE oi.fulfillment = 'preorder' AND oi.deducted_qty < oi.quantity
+               AND o.status NOT IN ('cancelled', 'expired')
+             ORDER BY o.id, oi.id"
+        )->fetchAll();
+    }
+
+    private function allocateLocked(PDO $pdo, int $batchId, int $orderItemId, int $quantity, int $adminId): void
+    {
+        $batch = $pdo->prepare('SELECT id, batch_no, product_id, quantity FROM production_batches WHERE id = ? FOR UPDATE');
+        $batch->execute([$batchId]);
+        $batchRow = $batch->fetch();
+        if (!$batchRow) throw new DomainException('Lote não encontrado.');
+
+        $used = $pdo->prepare('SELECT COALESCE(SUM(quantity), 0) FROM order_batch_links WHERE batch_id = ? AND reversed_at IS NULL');
+        $used->execute([$batchId]);
+        $remaining = (int) $batchRow['quantity'] - (int) $used->fetchColumn();
+
+        $item = $pdo->prepare(
+            "SELECT oi.id, oi.order_id, oi.product_id, oi.product_name, oi.quantity, oi.deducted_qty, oi.fulfillment, o.status
+             FROM order_items oi JOIN orders o ON o.id = oi.order_id WHERE oi.id = ? FOR UPDATE"
+        );
+        $item->execute([$orderItemId]);
+        $itemRow = $item->fetch();
+        if (!$itemRow || $itemRow['fulfillment'] !== 'preorder') throw new DomainException('Esse item não é uma encomenda em espera.');
+        if (in_array($itemRow['status'], ['cancelled', 'expired'], true)) throw new DomainException('O pedido não está mais em aberto.');
+        if ((int) $itemRow['product_id'] !== (int) $batchRow['product_id']) throw new DomainException('O lote precisa ser do mesmo sabor e tamanho da encomenda.');
+
+        $needed = (int) $itemRow['quantity'] - (int) $itemRow['deducted_qty'];
+        $take = min($quantity, $remaining, $needed);
+        if ($take < 1) throw new DomainException('Esse lote não tem saldo livre para vincular, ou a encomenda já foi atendida.');
+
+        $product = $pdo->prepare('SELECT stock_qty FROM products WHERE id = ? FOR UPDATE');
+        $product->execute([$batchRow['product_id']]);
+        $stock = $product->fetch();
+        if (!$stock || (int) $stock['stock_qty'] < $take) throw new DomainException('O estoque desse sabor não cobre a baixa da encomenda.');
+
+        $pdo->prepare('UPDATE products SET stock_qty = stock_qty - ? WHERE id = ? AND stock_qty >= ?')->execute([$take, $batchRow['product_id'], $take]);
+        $pdo->prepare("INSERT INTO stock_movements (product_id, order_id, admin_user_id, movement_type, quantity_delta, reason) VALUES (?, ?, ?, 'sale', ?, ?)")
+            ->execute([$batchRow['product_id'], $itemRow['order_id'], $adminId, -$take, 'Baixa da encomenda no lote ' . $batchRow['batch_no']]);
+        $pdo->prepare('UPDATE order_items SET deducted_qty = deducted_qty + ? WHERE id = ?')->execute([$take, $orderItemId]);
+        $pdo->prepare('INSERT INTO order_batch_links (order_id, order_item_id, batch_id, quantity) VALUES (?, ?, ?, ?)')
+            ->execute([$itemRow['order_id'], $orderItemId, $batchId, $take]);
+        $pdo->prepare("UPDATE orders SET stock_state = 'deducted' WHERE id = ?")->execute([$itemRow['order_id']]);
     }
 }
