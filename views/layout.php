@@ -1,6 +1,6 @@
 <?php
 $user = currentUser();
-$cartCount = array_sum(array_map('intval', $_SESSION['cart'] ?? []));
+$cartCount = cartItemCount();
 $cartUnit = $cartCount === 1 ? 'item' : 'itens';
 $flashes = consumeFlashes();
 $pageTitle = $title ?? 'Felito — sorvetes artesanais';
@@ -24,10 +24,10 @@ $hasCustomerMenu = in_array($name, ['catalog', 'cart', 'orders'], true);
     <nav class="topnav" aria-label="Navegação principal">
       <a href="/"<?= $name === 'catalog' ? ' aria-current="page"' : '' ?>>Sabores</a>
       <a href="/pedidos"<?= $name === 'orders' ? ' aria-current="page"' : '' ?>>Meus pedidos</a>
-      <?php if ($user && $user['role'] === 'admin'): ?><a href="/gestor"<?= (in_array($name, ['admin_orders', 'admin_products', 'admin_stock'], true) || str_starts_with($name, 'controle_')) ? ' aria-current="page"' : '' ?>>Gestão</a><?php endif ?>
+      <?php if ($user && $user['role'] === 'admin'): ?><a href="/gestor"<?= (str_starts_with($name, 'admin_') || str_starts_with($name, 'controle_')) ? ' aria-current="page"' : '' ?>>Gestão</a><?php endif ?>
     </nav>
     <div class="top-actions">
-      <a class="button button-outline button-small" href="/carrinho">Carrinho <span class="cart-count" aria-label="<?= (int) $cartCount ?> <?= e($cartUnit) ?>"><?= (int) $cartCount ?></span></a>
+      <a class="button button-outline button-small" href="/carrinho">Carrinho <span class="cart-count" id="cart-count" aria-label="<?= (int) $cartCount ?> <?= e($cartUnit) ?>"><?= (int) $cartCount ?></span></a>
       <?php if ($user): ?>
         <span class="user-greeting">Olá, <?= e(explode(' ', trim($user['name']))[0]) ?></span>
         <form method="post" action="/sair" class="inline-form"><?= csrfField() ?><button class="text-button" type="submit">Sair</button></form>

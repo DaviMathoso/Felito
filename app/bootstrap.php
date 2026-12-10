@@ -66,12 +66,111 @@ function money(string|int|float $value): string
     return 'R$ ' . number_format((float) $value, 2, ',', '.');
 }
 
+function moneyFreight(string|int|float $value): string
+{
+    return money($value) . ' + Frete';
+}
+
 function statusLabel(string $status): string
 {
     return match ($status) {
-        'received' => 'Recebido', 'preparing' => 'Em preparo', 'ready' => 'Pronto para retirada',
-        'delivered' => 'Entregue', 'cancelled' => 'Cancelado', 'expired' => 'Expirado', default => 'Em atualização',
+        'received' => 'Pendente', 'preparing' => 'Em preparo', 'ready' => 'Pronto para entrega',
+        'delivered' => 'Finalizado', 'cancelled' => 'Cancelado', 'expired' => 'Expirado', default => 'Em atualização',
     };
+}
+
+function orderStatuses(): array
+{
+    return ['received', 'preparing', 'ready', 'delivered', 'cancelled', 'expired'];
+}
+
+function leadLabel(string $fulfillment): string
+{
+    return match ($fulfillment) {
+        'preorder' => '5 dias úteis',
+        'mixed' => '1 dia útil (estoque) e 5 dias úteis (encomenda)',
+        default => '1 dia útil',
+    };
+}
+
+function normalizeCart(?array $raw = null): array
+{
+    $raw ??= $_SESSION['cart'] ?? [];
+    $cart = [];
+    foreach ($raw as $id => $value) {
+        $id = (int) $id;
+        if ($id < 1) continue;
+        if (is_array($value)) {
+            $stock = (int) ($value['stock'] ?? 0);
+            $preorder = (int) ($value['preorder'] ?? 0);
+        } else {
+            $stock = (int) $value;
+            $preorder = 0;
+        }
+        $stock = max(0, min(99, $stock));
+        $preorder = max(0, min(99, $preorder));
+        if ($stock > 0 || $preorder > 0) $cart[$id] = ['stock' => $stock, 'preorder' => $preorder];
+    }
+    return $cart;
+}
+
+function saveCart(array $cart): void
+{
+    $_SESSION['cart'] = $cart;
+}
+
+function cartItemCount(?array $cart = null): int
+{
+    $total = 0;
+    foreach ($cart ?? normalizeCart() as $line) $total += (int) $line['stock'] + (int) $line['preorder'];
+    return $total;
+}
+
+function cartLines(array $cart): array
+{
+    $lines = [];
+    foreach ($cart as $id => $qty) {
+        if ((int) $qty['stock'] > 0) $lines[] = ['product_id' => (int) $id, 'quantity' => (int) $qty['stock'], 'fulfillment' => 'stock'];
+        if ((int) $qty['preorder'] > 0) $lines[] = ['product_id' => (int) $id, 'quantity' => (int) $qty['preorder'], 'fulfillment' => 'preorder'];
+    }
+    return $lines;
+}
+
+function whatsappUrl(string $phone, string $text = ''): string
+{
+    $digits = preg_replace('/\D+/', '', $phone) ?? '';
+    if ($digits !== '' && !str_starts_with($digits, '55') && strlen($digits) <= 11) $digits = '55' . $digits;
+    $url = 'https://wa.me/' . $digits;
+    if ($text !== '') $url .= '?text=' . rawurlencode($text);
+    return $url;
+}
+
+function orderConfirmationMessage(array $order, string $pix): string
+{
+    $lines = [
+        'Olá, ' . ($order['customer_name'] ?? 'cliente') . '!',
+        'Segue a confirmação do pedido #' . (int) ($order['id'] ?? 0) . '.',
+        '',
+        'Itens:',
+    ];
+    foreach ($order['items'] ?? [] as $item) {
+        $kind = ($item['fulfillment'] ?? 'stock') === 'preorder' ? ' (sob encomenda)' : '';
+        $lines[] = '- ' . (int) $item['quantity'] . ' × ' . $item['product_name'] . ' (' . $item['size_label'] . ')' . $kind;
+    }
+    $lines[] = '';
+    $lines[] = 'Total: ' . money($order['total'] ?? 0) . ' + frete';
+    $lines[] = 'Pix: ' . ($pix !== '' ? $pix : 'a combinar com a equipe');
+    $address = trim(implode(', ', array_filter([
+        trim((string) ($order['delivery_address'] ?? '')),
+        trim((string) ($order['delivery_district'] ?? '')),
+        trim((string) ($order['delivery_city'] ?? '')),
+        trim((string) ($order['delivery_complement'] ?? '')),
+    ], static fn(string $part): bool => $part !== '')));
+    $lines[] = '';
+    $lines[] = $address !== ''
+        ? 'Por favor, confirme se o endereço de entrega está correto: ' . $address . '.'
+        : 'Por favor, confirme o endereço de entrega para seguirmos com o pedido.';
+    return implode("\n", $lines);
 }
 
 function localDateTime(string $value, string $format = 'd/m/Y H:i'): string
