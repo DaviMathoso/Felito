@@ -11,13 +11,8 @@ final class CatalogController
     {
         $products = Database::pdo()->query(
             'SELECT id, name, description, image_path, size_label, price, stock_qty, min_stock, is_featured
-             FROM products WHERE is_active = 1 ORDER BY is_featured DESC, name, size_label'
+             FROM products WHERE is_active = 1 ORDER BY is_featured DESC, name'
         )->fetchAll();
-        $available = array_values(array_filter($products, static fn(array $product): bool => (int) $product['stock_qty'] > 0));
-        view('catalog', [
-            'available' => $available,
-            'catalog' => $products,
-            'cart' => \normalizeCart(),
-        ]);
+        view('catalog', ['products' => $products]);
     }
 }
