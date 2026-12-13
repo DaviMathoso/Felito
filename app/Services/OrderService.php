@@ -3,168 +3,219 @@ declare(strict_types=1);
 
 namespace App\Services;
 
+use App\Core\BusinessDays;
 use App\Core\Database;
+use App\Core\Transaction;
+use DateTimeImmutable;
 use DomainException;
 use PDO;
-use Throwable;
 
+/**
+ * Pedido da loja online. O cabeçalho "orders/order_items" alimenta "Meus pedidos", pontos e privacidade;
+ * a venda de verdade (estoque, status, pagamento, lote) vive em ctl_orders/ctl_sales, criada na mesma transação.
+ */
 final class OrderService
 {
-    private const NEXT_STATUS = [
-        'received' => ['preparing'],
-        'preparing' => ['ready'],
-        'ready' => ['delivered'],
-        'delivered' => [],
-        'cancelled' => [],
-        'expired' => [],
-    ];
+    public const MAX_QTY = 99;
 
-    public function create(int $userId, array $cart, string $pickupDate, ?string $note): int
+    /** Prazos em dias úteis e menor data possível para cada modalidade presente no carrinho. */
+    public function deadlines(bool $hasStock, bool $hasPreorder, ?DateTimeImmutable $today = null): array
     {
-        $pdo = Database::pdo();
-        $pdo->beginTransaction();
-        try {
-            $items = [];
-            $totalCents = 0;
-            ksort($cart, SORT_NUMERIC);
+        $settings = new SettingsService();
+        $holidays = BusinessDays::parseHolidays($settings->get('holidays', ''));
+        $today ??= new DateTimeImmutable('today');
+        $stockDays = max(0, (int) $settings->get('lead_days_stock', '1'));
+        $preDays = max(0, (int) $settings->get('lead_days_preorder', '5'));
+        $stockDate = BusinessDays::add($today, $stockDays, $holidays);
+        $preDate = BusinessDays::add($today, $preDays, $holidays);
+        $min = $stockDate;
+        if ($hasPreorder && (!$hasStock || $preDate > $stockDate)) $min = $preDate;
+        if (!$hasStock && !$hasPreorder) $min = $stockDate;
+        return [
+            'stock_days' => $stockDays, 'preorder_days' => $preDays,
+            'stock_date' => $stockDate->format('Y-m-d'), 'preorder_date' => $preDate->format('Y-m-d'),
+            'min_date' => $min->format('Y-m-d'),
+        ];
+    }
 
-            $lock = $pdo->prepare('SELECT id, name, size_label, price, stock_qty FROM products WHERE id = ? AND is_active = 1 FOR UPDATE');
-            foreach ($cart as $productId => $quantity) {
-                $lock->execute([(int) $productId]);
-                $product = $lock->fetch();
-                if (!$product) {
-                    throw new DomainException('Um produto do carrinho não está mais disponível. Revise seu carrinho.');
-                }
-                $quantity = (int) $quantity;
-                if ($quantity < 1 || $quantity > 99) {
-                    throw new DomainException('Revise as quantidades do carrinho e tente novamente.');
-                }
-                if ((int) $product['stock_qty'] < $quantity) {
-                    throw new DomainException("Estoque insuficiente para {$product['name']}. Ajuste a quantidade e tente novamente.");
-                }
-                $priceCents = self::toCents((string) $product['price']);
-                $totalCents += $priceCents * $quantity;
-                $items[] = ['product' => $product, 'quantity' => $quantity, 'price_cents' => $priceCents];
-            }
-            if (!$items) {
-                throw new DomainException('Adicione ao menos um sabor antes de finalizar.');
-            }
-            if ($pickupDate < date('Y-m-d')) {
-                throw new DomainException('A data de retirada precisa ser hoje ou uma data futura.');
-            }
+    /**
+     * Valida o carrinho contra o catálogo e o estoque reais. Com $strict=false não lança erro: devolve os avisos em "problems"
+     * (usado para mostrar o carrinho); com $strict=true (checkout) o primeiro problema interrompe o pedido.
+     * @param list<array{mode:string,flavor_id:int,size_id:int,qty:int}> $cart
+     * @return array{lines:list<array>,total_cents:int,has_stock:bool,has_preorder:bool,problems:list<string>}
+     */
+    public function priceCart(array $cart, bool $strict = true): array
+    {
+        $catalog = new CatalogoService();
+        $stock = new InventoryService();
+        $locations = $catalog->onlineLocationIds();
+        $prices = $catalog->priceMap($locations[0]);
+        $settings = new SettingsService();
+        $flavors = [];
+        foreach ($catalog->flavors(true) as $flavor) $flavors[(int) $flavor['id']] = $flavor;
+        $sizes = [];
+        foreach ($catalog->sizes(true) as $size) $sizes[(int) $size['id']] = $size;
 
-            $insertOrder = $pdo->prepare("INSERT INTO orders (user_id, status, pickup_date, note, total, reserved_until) VALUES (?, 'received', ?, ?, ?, DATE_ADD(UTC_TIMESTAMP(), INTERVAL 5 DAY))");
-            $insertOrder->execute([$userId, $pickupDate, $note ?: null, self::fromCents($totalCents)]);
+        $problems = [];
+        $problem = static function (string $message) use ($strict, &$problems): void {
+            if ($strict) throw new DomainException($message);
+            $problems[] = $message;
+        };
+        $lines = [];
+        $total = 0;
+        $preorderUnits = ['tradicional' => 0, 'zero_lactose' => 0];
+        foreach ($cart as $item) {
+            $f = (int) $item['flavor_id'];
+            $z = (int) $item['size_id'];
+            $qty = (int) $item['qty'];
+            $mode = $item['mode'] === 'encomenda' ? 'encomenda' : 'estoque';
+            if ($qty < 1 || $qty > self::MAX_QTY) {
+                $problem('Revise as quantidades do carrinho e tente novamente.');
+                continue;
+            }
+            if (!isset($flavors[$f], $sizes[$z]) || !isset($prices[$f . '|' . $z])) {
+                $problem('Um item do carrinho não está mais disponível. Revise seu carrinho.');
+                continue;
+            }
+            $label = $flavors[$f]['name'] . ' ' . $sizes[$z]['name'];
+            $locationId = $locations[0];
+            $max = null;
+            if ($mode === 'estoque') {
+                $locationId = 0;
+                $best = 0;
+                foreach ($locations as $candidate) {
+                    $have = $stock->available($candidate, $f, $z, $strict);
+                    $best = max($best, $have);
+                    if ($locationId === 0 && $have >= $qty) $locationId = $candidate;
+                }
+                $max = $best;
+                if ($locationId === 0) {
+                    $problem("Estoque insuficiente para $label (disponível: $best). Ajuste a quantidade e tente novamente.");
+                    $locationId = $locations[0];
+                }
+            } else {
+                if ((int) $flavors[$f]['allow_preorder'] !== 1 || ($sizes[$z]['line'] === 'zero_lactose' && (int) $flavors[$f]['lactose_free_ok'] !== 1)) {
+                    $problem("$label não está disponível sob encomenda.");
+                    continue;
+                }
+                $preorderUnits[$sizes[$z]['line']] += $qty;
+            }
+            $cents = self::toCents(number_format($prices[$f . '|' . $z], 2, '.', ''));
+            $total += $cents * $qty;
+            $lines[] = ['mode' => $mode, 'flavor_id' => $f, 'size_id' => $z, 'qty' => $qty, 'location_id' => $locationId, 'max' => $max,
+                        'price_cents' => $cents, 'flavor_name' => $flavors[$f]['name'], 'size_name' => $sizes[$z]['name'], 'line' => $sizes[$z]['line']];
+        }
+        if (!$lines && $strict) throw new DomainException('Adicione ao menos um sabor antes de finalizar.');
+        foreach (['tradicional' => 'Tradicional', 'zero_lactose' => 'Zero Lactose'] as $line => $name) {
+            $min = max(1, (int) $settings->get('min_order_' . $line, '1'));
+            if ($preorderUnits[$line] > 0 && $preorderUnits[$line] < $min) {
+                $problem("O pedido mínimo para encomendas $name é de $min unidade(s). Você tem {$preorderUnits[$line]}.");
+            }
+        }
+        return ['lines' => $lines, 'total_cents' => $total, 'problems' => $problems,
+                'has_stock' => (bool) array_filter($lines, static fn($l) => $l['mode'] === 'estoque'),
+                'has_preorder' => (bool) array_filter($lines, static fn($l) => $l['mode'] === 'encomenda')];
+    }
+
+    /**
+     * @param array{phone:string,delivery_method:string,delivery_address:string,delivery_notes:string} $meta
+     * @return int id em orders
+     */
+    public function create(int $userId, array $cart, string $pickupDate, ?string $note, array $meta): int
+    {
+        return (int) Transaction::run(function () use ($userId, $cart, $pickupDate, $note, $meta): int {
+            $pdo = Database::pdo();
+            $user = $pdo->prepare('SELECT name, email, phone FROM users WHERE id = ? FOR UPDATE');
+            $user->execute([$userId]);
+            $account = $user->fetch() ?: throw new DomainException('Sessão inválida. Entre novamente.');
+
+            $priced = $this->priceCart($cart);
+            $deadline = $this->deadlines($priced['has_stock'], $priced['has_preorder']);
+            if ($pickupDate < $deadline['min_date']) {
+                throw new DomainException('A data escolhida é anterior ao prazo. Escolha a partir de ' . date('d/m/Y', strtotime($deadline['min_date'])) . '.');
+            }
+            $phone = trim($meta['phone']);
+            if (!preg_match('/^[0-9+() .-]{8,30}$/', $phone)) throw new DomainException('Confirme um telefone válido para contato.');
+            $method = $meta['delivery_method'] === 'entrega' ? 'entrega' : 'retirada';
+            $address = trim($meta['delivery_address']);
+            if ($method === 'entrega' && mb_strlen($address) < 8) throw new DomainException('Informe o endereço completo para a entrega.');
+
+            $reserve = $priced['has_preorder'] ? 'INTERVAL 365 DAY' : 'INTERVAL 5 DAY';
+            $pdo->prepare("INSERT INTO orders (user_id, status, pickup_date, note, total, reserved_until) VALUES (?, 'received', ?, ?, ?, DATE_ADD(UTC_TIMESTAMP(), $reserve))")
+                ->execute([$userId, $pickupDate, $note ?: null, self::fromCents($priced['total_cents'])]);
             $orderId = (int) $pdo->lastInsertId();
-            $insertItem = $pdo->prepare('INSERT INTO order_items (order_id, product_id, product_name, size_label, quantity, unit_price) VALUES (?, ?, ?, ?, ?, ?)');
-            $updateStock = $pdo->prepare('UPDATE products SET stock_qty = stock_qty - ? WHERE id = ? AND stock_qty >= ?');
-            $movement = $pdo->prepare("INSERT INTO stock_movements (product_id, order_id, movement_type, quantity_delta, reason) VALUES (?, ?, 'sale', ?, ?)");
-
-            foreach ($items as $item) {
-                $product = $item['product'];
-                $quantity = $item['quantity'];
-                $insertItem->execute([$orderId, $product['id'], $product['name'], $product['size_label'], $quantity, self::fromCents($item['price_cents'])]);
-                $updateStock->execute([$quantity, $product['id'], $quantity]);
-                if ($updateStock->rowCount() !== 1) {
-                    throw new DomainException("O estoque de {$product['name']} foi atualizado. Revise seu carrinho.");
-                }
-                $movement->execute([$product['id'], $orderId, -$quantity, "Venda do pedido #$orderId"]);
+            $item = $pdo->prepare('INSERT INTO order_items (order_id, product_id, flavor_id, size_id, order_mode, product_name, size_label, quantity, unit_price) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?)');
+            foreach ($priced['lines'] as $line) {
+                $item->execute([$orderId, $line['flavor_id'], $line['size_id'], $line['mode'], $line['flavor_name'], $line['size_name'], $line['qty'], self::fromCents($line['price_cents'])]);
             }
 
-            $pdo->commit();
+            if ($phone !== (string) $account['phone']) $pdo->prepare('UPDATE users SET phone = ? WHERE id = ?')->execute([$phone, $userId]);
+            $clientId = (new ClienteService())->findOrCreateForUser($userId, (string) $account['name'], $phone, (string) $account['email']);
+            if ($method === 'entrega') $pdo->prepare("UPDATE ctl_clients SET address = ? WHERE id = ?")->execute([mb_substr($address, 0, 255), $clientId]);
+
+            (new VendaService())->createOrder([
+                'channel' => 'loja', 'client_id' => $clientId, 'location_id' => $priced['lines'][0]['location_id'], 'sale_date' => date('Y-m-d'),
+                'pickup_date' => $pickupDate, 'contact_phone' => $phone, 'delivery_method' => $method, 'delivery_address' => $address,
+                'delivery_notes' => $meta['delivery_notes'], 'note' => (string) $note, 'online_order_id' => $orderId,
+                'lines' => array_map(static fn($l) => ['flavor_id' => $l['flavor_id'], 'size_id' => $l['size_id'], 'qty' => $l['qty'],
+                                                        'order_mode' => $l['mode'], 'location_id' => $l['location_id'], 'status' => 'a_fazer'], $priced['lines']),
+            ], $userId);
             return $orderId;
-        } catch (Throwable $error) {
-            if ($pdo->inTransaction()) {
-                $pdo->rollBack();
-            }
-            throw $error;
-        }
+        });
     }
 
-    public function changeStatus(int $orderId, string $newStatus, int $adminId): void
+    /** Espelha o andamento das linhas de venda no pedido online (usado por Meus pedidos e pelos pontos). */
+    public function syncFromSales(int $orderNo): void
     {
-        if (!in_array($newStatus, ['preparing', 'ready', 'delivered'], true)) {
-            throw new DomainException('Essa mudança de situação não é permitida.');
-        }
         $pdo = Database::pdo();
-        $pdo->beginTransaction();
-        try {
-            $find = $pdo->prepare('SELECT status FROM orders WHERE id = ? FOR UPDATE');
-            $find->execute([$orderId]);
-            $order = $find->fetch();
-            if (!$order || !in_array($newStatus, self::NEXT_STATUS[$order['status']], true)) {
-                throw new DomainException('A situação selecionada não é a próxima etapa deste pedido.');
-            }
-            $update = $pdo->prepare('UPDATE orders SET status = ? WHERE id = ?');
-            $update->execute([$newStatus, $orderId]);
-            if ($newStatus === 'delivered') {
-                $this->awardLoyaltyPoints($pdo, $orderId);
-            }
-            $pdo->commit();
-        } catch (Throwable $error) {
-            if ($pdo->inTransaction()) $pdo->rollBack();
-            throw $error;
-        }
+        $stmt = $pdo->prepare('SELECT o.online_order_id, w.status AS current FROM ctl_orders o JOIN orders w ON w.id = o.online_order_id WHERE o.order_no = ?');
+        $stmt->execute([$orderNo]);
+        $order = $stmt->fetch();
+        if (!$order) return;
+        $lines = $pdo->prepare('SELECT status FROM ctl_sales WHERE order_no = ?');
+        $lines->execute([$orderNo]);
+        $statuses = array_values(array_filter($lines->fetchAll(PDO::FETCH_COLUMN), static fn($s) => $s !== 'cancelado'));
+        $done = ['entregue', 'pago', 'resgate'];
+        if (!$statuses) $new = $order['current'] === 'expired' ? 'expired' : 'cancelled';
+        elseif (!array_diff($statuses, $done)) $new = 'delivered';
+        elseif (!in_array('a_fazer', $statuses, true) && in_array('a_entregar', $statuses, true)) $new = 'ready';
+        elseif (array_intersect($statuses, $done)) $new = 'preparing';
+        else $new = 'received';
+        if ($new === $order['current']) return;
+        $pdo->prepare('UPDATE orders SET status = ? WHERE id = ?')->execute([$new, $order['online_order_id']]);
+        if ($new === 'delivered') $this->awardLoyaltyPoints($pdo, (int) $order['online_order_id']);
     }
 
+    /** Cancelamento do pedido online pelo gestor: devolve o estoque pelo controle e preserva o histórico. */
     public function cancel(int $orderId, int $adminId): void
     {
         $pdo = Database::pdo();
-        $pdo->beginTransaction();
-        try {
-            $find = $pdo->prepare('SELECT status FROM orders WHERE id = ? FOR UPDATE');
-            $find->execute([$orderId]);
-            $order = $find->fetch();
-            if (!$order || in_array($order['status'], ['delivered', 'cancelled', 'expired'], true)) {
-                throw new DomainException('Este pedido já foi finalizado ou cancelado.');
-            }
-
-            $items = $pdo->prepare('SELECT product_id, quantity FROM order_items WHERE order_id = ? ORDER BY product_id');
-            $items->execute([$orderId]);
-            $restock = $pdo->prepare('UPDATE products SET stock_qty = stock_qty + ? WHERE id = ?');
-            $movement = $pdo->prepare("INSERT INTO stock_movements (product_id, order_id, admin_user_id, movement_type, quantity_delta, reason) VALUES (?, ?, ?, 'return', ?, ?)");
-            foreach ($items->fetchAll() as $item) {
-                $restock->execute([$item['quantity'], $item['product_id']]);
-                $movement->execute([$item['product_id'], $orderId, $adminId, $item['quantity'], "Devolução do pedido #$orderId"]);
-            }
-            $pdo->prepare("UPDATE orders SET status = 'cancelled' WHERE id = ?")->execute([$orderId]);
-            $pdo->commit();
-        } catch (Throwable $error) {
-            if ($pdo->inTransaction()) $pdo->rollBack();
-            throw $error;
-        }
+        $no = $pdo->prepare('SELECT order_no FROM ctl_orders WHERE online_order_id = ?');
+        $no->execute([$orderId]);
+        $orderNo = $no->fetchColumn();
+        if ($orderNo === false) throw new DomainException('Pedido não encontrado.');
+        (new VendaService())->cancelOrder((int) $orderNo, $adminId);
     }
 
+    /** Libera reservas de pedidos de pronta entrega não retirados no prazo. Encomendas nunca expiram sozinhas. */
     public function expireDueReservations(): int
     {
         $pdo = Database::pdo();
-        $due = $pdo->query("SELECT id FROM orders WHERE status IN ('received','preparing','ready') AND reserved_until <= UTC_TIMESTAMP() ORDER BY id LIMIT 100")->fetchAll(PDO::FETCH_COLUMN);
+        $due = $pdo->query(
+            "SELECT w.id, o.order_no FROM orders w JOIN ctl_orders o ON o.online_order_id = w.id
+             WHERE w.status IN ('received','preparing','ready') AND w.reserved_until <= UTC_TIMESTAMP()
+               AND NOT EXISTS (SELECT 1 FROM order_items i WHERE i.order_id = w.id AND i.order_mode = 'encomenda')
+               AND NOT EXISTS (SELECT 1 FROM ctl_sales s WHERE s.order_no = o.order_no AND (s.paid = 1 OR s.status IN ('entregue', 'pago')))
+             ORDER BY w.id LIMIT 100"
+        )->fetchAll();
+        $sales = new VendaService();
         $expired = 0;
-        foreach ($due as $id) {
-            $pdo->beginTransaction();
-            try {
-                $find = $pdo->prepare('SELECT user_id, status FROM orders WHERE id = ? FOR UPDATE');
-                $find->execute([(int) $id]);
-                $order = $find->fetch();
-                if (!$order || !in_array($order['status'], ['received', 'preparing', 'ready'], true)) {
-                    $pdo->commit();
-                    continue;
-                }
-                $items = $pdo->prepare('SELECT product_id, quantity FROM order_items WHERE order_id = ? ORDER BY product_id');
-                $items->execute([(int) $id]);
-                $restock = $pdo->prepare('UPDATE products SET stock_qty = stock_qty + ? WHERE id = ?');
-                $movement = $pdo->prepare("INSERT INTO stock_movements (product_id, order_id, movement_type, quantity_delta, reason) VALUES (?, ?, 'return', ?, ?)");
-                foreach ($items->fetchAll() as $item) {
-                    $restock->execute([$item['quantity'], $item['product_id']]);
-                    $movement->execute([$item['product_id'], (int) $id, $item['quantity'], "Reserva expirada do pedido #$id"]);
-                }
-                $pdo->prepare("UPDATE orders SET status = 'expired' WHERE id = ?")->execute([(int) $id]);
-                $pdo->commit();
-                $expired++;
-            } catch (Throwable $error) {
-                if ($pdo->inTransaction()) $pdo->rollBack();
-                throw $error;
-            }
+        foreach ($due as $row) {
+            Transaction::run(function () use ($pdo, $sales, $row): void {
+                $sales->cancelOrder((int) $row['order_no'], 0);
+                $pdo->prepare("UPDATE orders SET status = 'expired' WHERE id = ?")->execute([(int) $row['id']]);
+            });
+            $expired++;
         }
         return $expired;
     }
@@ -190,7 +241,7 @@ final class OrderService
         return ((int) $parts[1] * 100) + (int) str_pad($parts[2] ?? '', 2, '0');
     }
 
-    private static function fromCents(int $cents): string
+    public static function fromCents(int $cents): string
     {
         return intdiv($cents, 100) . '.' . str_pad((string) ($cents % 100), 2, '0', STR_PAD_LEFT);
     }

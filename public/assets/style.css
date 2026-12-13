@@ -411,3 +411,67 @@ details.client-group > .group-body { display: grid; gap: 12px; padding: 4px 16px
   .bar-row { grid-template-columns: 1fr; gap: 4px; }
   .chart-columns { gap: 6px; }
 }
+
+
+/* ===== Componentes novos (loja e gestão) ===== */
+.size-list { display: grid; gap: 10px; margin-top: 12px; }
+.size-row { display: grid; gap: 8px; padding: 10px 0; border-top: 1px dashed var(--line-soft); }
+.size-info { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; font: 14px var(--sans); }
+.size-actions { display: flex; align-items: center; gap: 10px; }
+.size-actions .button-primary { width: auto; justify-content: center; }
+.stepper { display: inline-flex; align-items: stretch; border: 1px solid var(--line); background: #fff; }
+.stepper button { width: 34px; border: 0; background: transparent; font-size: 18px; cursor: pointer; }
+.stepper input { width: 46px; border: 0; border-left: 1px solid var(--line-soft); border-right: 1px solid var(--line-soft); text-align: center; background: transparent; -moz-appearance: textfield; }
+.in-cart { font: 12px var(--sans); color: var(--green); }
+.badge-order { background: var(--green); }
+.line-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; margin: 26px 0 10px; }
+.line-heading h3 { margin: 0; font-size: 22px; }
+.tag-wait { background: var(--orange-pale); color: #73320e; }
+.toast-region { position: fixed; right: 16px; bottom: 16px; z-index: 50; display: grid; gap: 8px; max-width: min(92vw, 340px); }
+.toast { padding: 11px 15px; border: 1px solid var(--green); background: var(--panel); box-shadow: 0 6px 18px rgba(0,0,0,.14); font: 13px var(--sans); transition: opacity .5s, transform .5s; }
+.toast-error { border-color: var(--danger); color: var(--danger); }
+.toast-out { opacity: 0; transform: translateY(6px); }
+.check-row { display: flex; align-items: center; gap: 9px; font: 14px var(--sans); }
+.check-row input { width: auto; }
+.choice-row { display: flex; flex-wrap: wrap; gap: 8px 22px; }
+.compact-textarea { min-height: 0; font-size: 14px; }
+.small-label { font-size: 13px; }
+.summary-total small { font-size: 14px; font-weight: 400; }
+.order-table td { vertical-align: top; }
+.order-table .items-cell { min-width: 300px; }
+.line-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 4px 0; }
+.line-text small { color: var(--muted); }
+.status-select { padding: 4px 8px; border: 1px solid var(--line-soft); font: 700 12px var(--sans); cursor: pointer; }
+.order-details { margin-top: 8px; font: 13px var(--sans); }
+.order-details summary { cursor: pointer; color: var(--muted); }
+.tag-channel-loja { background: var(--green-pale); color: #28462e; }
+.tag-channel-importado { background: #e9e5da; }
+.bar-received { width: 100%; background: var(--ink); margin-top: auto; }
+.chart-col .bar { display: flex; flex-direction: column; justify-content: flex-end; }
+.rank-row { display: grid; grid-template-columns: minmax(80px, 1fr) minmax(60px, 1.2fr) auto; align-items: center; gap: 10px; margin: 6px 0; font: 13px var(--sans); }
+
+/* ===== Visual da loja: toalha de mesa de vó (xadrez suave, verde-floresta e dourado) ===== */
+body.theme-shop {
+  --paper: #eef2ee; --panel: #fbfaf3; --ink: #0d3331; --muted: #3d5a56; --line: #0d3331; --line-soft: rgba(13, 51, 49, .28);
+  --orange: #d9a623; --orange-dark: #0d3331; --orange-pale: #f6ecc9; --green: #0d3331; --green-pale: #dfeae6; --gold: #d9a623;
+  background-color: #f4f6f1;
+  background-image:
+    repeating-linear-gradient(0deg, rgba(166, 192, 190, .28) 0 34px, transparent 34px 68px),
+    repeating-linear-gradient(90deg, rgba(166, 192, 190, .28) 0 34px, transparent 34px 68px);
+}
+body.theme-shop .blob { display: none; }
+body.theme-shop .topbar { background: rgba(251, 250, 243, .94); border-bottom: 3px solid var(--gold); }
+body.theme-shop .brand { color: var(--green); }
+body.theme-shop .panel { background: rgba(251, 250, 243, .96); }
+body.theme-shop .hero h1 { text-transform: none; font-weight: 700; letter-spacing: -.02em; position: relative; display: inline-block; }
+body.theme-shop .hero h1::after { content: ""; position: absolute; left: -10px; right: -10px; bottom: -6px; height: 14px; border: 3px solid var(--gold); border-radius: 50%; transform: rotate(-1.2deg); opacity: .85; pointer-events: none; }
+body.theme-shop .section-heading h2, body.theme-shop .line-heading h3 { color: var(--green); }
+body.theme-shop .section-heading { padding: 14px 18px; border: 2px solid var(--gold); border-radius: 14px; background: rgba(251, 250, 243, .9); margin-top: 34px; }
+body.theme-shop .product-card { border: 2px solid var(--gold); border-radius: 14px; overflow: hidden; background: var(--panel); }
+body.theme-shop .badge { background: var(--green); }
+body.theme-shop .button-primary { border-color: var(--green); background: var(--green); border-radius: 999px; }
+body.theme-shop .button-primary:hover { border-color: var(--gold); background: #134744; }
+body.theme-shop .tag { border: 1px solid var(--gold); background: var(--orange-pale); color: var(--green); }
+body.theme-shop .eyebrow .dot { background: var(--gold); }
+body.theme-shop .principle { border-top: 3px solid var(--gold); }
+body.theme-shop .toast { border-color: var(--gold); }

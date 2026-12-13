@@ -13,6 +13,9 @@ $keep = $search !== '' ? '?q=' . urlencode($search) : '';
         <?= csrfField() ?><input type="hidden" name="action" value="save"><input type="hidden" name="q" value="<?= e($search) ?>"><?php if ($editing): ?><input type="hidden" name="client_id" value="<?= (int) $editing['id'] ?>"><?php endif ?>
         <label for="client_name">Nome</label><input id="client_name" name="client_name" type="text" maxlength="120" required value="<?= e($editing['name'] ?? '') ?>">
         <label for="client_phone">Telefone</label><input id="client_phone" name="client_phone" type="tel" maxlength="30" placeholder="(21) 99999-9999" value="<?= e($editing['phone'] ?? '') ?>">
+        <label for="client_email">E-mail</label><input id="client_email" name="client_email" type="email" maxlength="190" value="<?= e($editing['email'] ?? '') ?>">
+        <label for="client_address">Endereço de entrega</label><input id="client_address" name="client_address" type="text" maxlength="255" value="<?= e($editing['address'] ?? '') ?>">
+        <?php if (!empty($editing['user_id'])): ?><p class="field-help">Este cliente tem conta na loja online (cadastros não são duplicados).</p><?php endif ?>
         <?php if ($editing): ?><span class="field-help">Se o novo nome já existir em outro cadastro, os dois são unidos e os lançamentos passam para o cadastro existente.</span><?php endif ?>
         <button class="button button-primary" type="submit"><?= $editing ? 'Salvar cliente' : 'Cadastrar cliente' ?></button>
         <?php if ($editing): ?><a class="button button-outline button-small" href="/gestor/controle/clientes<?= e($keep) ?>">Cancelar edição</a><?php endif ?>

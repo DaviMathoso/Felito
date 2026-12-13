@@ -66,6 +66,31 @@ function money(string|int|float $value): string
     return 'R$ ' . number_format((float) $value, 2, ',', '.');
 }
 
+/** Preço de vitrine: o frete é cobrado à parte e nunca entra no preço do produto. */
+function priceFreight(string|int|float $value): string
+{
+    return money($value) . ' + Frete';
+}
+
+/** Chave de item do carrinho: modalidade (e = pronta entrega, p = encomenda), sabor e tamanho. */
+function cartKey(string $mode, int $flavorId, int $sizeId): string
+{
+    return ($mode === 'encomenda' ? 'p' : 'e') . ':' . $flavorId . ':' . $sizeId;
+}
+
+/** Itens do carrinho da sessão como lista; chaves antigas ou inválidas são descartadas. */
+function cartItems(): array
+{
+    $items = [];
+    foreach ((array) ($_SESSION['cart'] ?? []) as $key => $qty) {
+        if (!is_string($key) || !preg_match('/^([ep]):(\d+):(\d+)$/', $key, $m)) continue;
+        $qty = (int) $qty;
+        if ($qty < 1) continue;
+        $items[] = ['key' => $key, 'mode' => $m[1] === 'p' ? 'encomenda' : 'estoque', 'flavor_id' => (int) $m[2], 'size_id' => (int) $m[3], 'qty' => min(99, $qty)];
+    }
+    return $items;
+}
+
 function statusLabel(string $status): string
 {
     return match ($status) {

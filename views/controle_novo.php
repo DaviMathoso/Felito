@@ -3,8 +3,8 @@ use App\Services\VendaService;
 
 $controleActive = 'vendas';
 $controleTitle = 'Novo pedido';
-$controleLead = 'Monte o pedido item por item e confirme. O estoque do local escolhido é baixado ao finalizar.';
-$head = $cart['head'] + ['client_name' => '', 'client_phone' => '', 'location_id' => 0, 'sale_date' => ''];
+$controleLead = 'Monte o pedido item por item e confirme. Itens de pronta entrega baixam o estoque ao finalizar; encomendas aguardam o lote de produção.';
+$head = $cart['head'] + ['client_name' => '', 'client_phone' => '', 'client_email' => '', 'location_id' => 0, 'sale_date' => '', 'pickup_date' => '', 'delivery_method' => 'retirada', 'delivery_address' => '', 'note' => ''];
 $locationId = (int) $head['location_id'] ?: (int) $defaultLocation;
 $saleDate = $head['sale_date'] !== '' ? $head['sale_date'] : date('Y-m-d');
 $flavorNames = [];
@@ -25,11 +25,19 @@ $orderTotal = 0.0;
       <div class="field-group"><label for="location_id">Local da venda</label><select id="location_id" name="location_id"><?php foreach ($locations as $location): ?><option value="<?= (int) $location['id'] ?>"<?= $locationId === (int) $location['id'] ? ' selected' : '' ?>><?= e($location['name']) ?></option><?php endforeach ?></select></div>
       <div class="field-group"><label for="sale_date">Data</label><input id="sale_date" name="sale_date" type="date" value="<?= e($saleDate) ?>"></div>
     </div>
+    <div class="form-four">
+      <div class="field-group"><label for="client_email">E-mail (opcional)</label><input id="client_email" name="client_email" type="email" maxlength="190" value="<?= e($head['client_email']) ?>"></div>
+      <div class="field-group"><label for="delivery_method">Retirada ou entrega</label><select id="delivery_method" name="delivery_method"><option value="retirada"<?= $head['delivery_method'] === 'retirada' ? ' selected' : '' ?>>Retirada</option><option value="entrega"<?= $head['delivery_method'] === 'entrega' ? ' selected' : '' ?>>Entrega</option></select></div>
+      <div class="field-group"><label for="pickup_date">Data combinada</label><input id="pickup_date" name="pickup_date" type="date" value="<?= e($head['pickup_date']) ?>"></div>
+      <div class="field-group"><label for="delivery_address">Endereço (se entrega)</label><input id="delivery_address" name="delivery_address" type="text" maxlength="255" value="<?= e($head['delivery_address']) ?>"></div>
+    </div>
+    <div class="field-group"><label for="order_note">Observações do pedido</label><input id="order_note" name="note" type="text" maxlength="500" value="<?= e($head['note']) ?>"></div>
 
     <div><div class="eyebrow"><span class="dot"></span>Passo 2</div><h2>Adicionar item</h2></div>
     <div class="form-row-end">
       <div class="field-group"><label for="flavor_id">Sabor</label><select id="flavor_id" name="flavor_id"><option value="">Selecione</option><?php foreach ($flavors as $item): ?><option value="<?= (int) $item['id'] ?>"><?= e($item['name']) ?></option><?php endforeach ?></select></div>
       <div class="field-group"><label for="size_id">Tamanho</label><select id="size_id" name="size_id"><option value="">Selecione</option><?php foreach ($sizes as $item): ?><option value="<?= (int) $item['id'] ?>"><?= e($item['name']) ?></option><?php endforeach ?></select></div>
+      <div class="field-group"><label for="order_mode">Modalidade</label><select id="order_mode" name="order_mode"><?php foreach (VendaService::MODES as $code => $label): ?><option value="<?= e($code) ?>"><?= e($label) ?></option><?php endforeach ?></select></div>
       <div class="field-group"><label for="qty">Qtd</label><input id="qty" name="qty" type="number" min="1" max="9999" value="1"></div>
       <div class="field-group"><label for="unit_price">Valor unitário (opcional)</label><input id="unit_price" name="unit_price" type="text" inputmode="decimal" placeholder="Usa o catálogo"></div>
       <div class="field-group"><label for="status">Situação</label><select id="status" name="status"><?php foreach (VendaService::STATUSES as $code => $label): ?><option value="<?= e($code) ?>"><?= e($label) ?></option><?php endforeach ?></select></div>
@@ -42,7 +50,7 @@ $orderTotal = 0.0;
       <p class="muted-copy">Nenhum item adicionado ainda.</p>
     <?php else: ?>
       <div class="table-scroll"><table class="data-table">
-        <thead><tr><th>Sabor</th><th>Tamanho</th><th class="num">Qtd</th><th class="num">Unitário</th><th class="num">Total</th><th>Situação</th><th></th></tr></thead>
+        <thead><tr><th>Sabor</th><th>Tamanho</th><th>Modalidade</th><th class="num">Qtd</th><th class="num">Unitário</th><th class="num">Total</th><th>Situação</th><th></th></tr></thead>
         <tbody>
         <?php foreach ($cart['lines'] as $index => $line):
             $status = (string) $line['status'];
@@ -52,6 +60,7 @@ $orderTotal = 0.0;
           <tr>
             <td><?= e($flavorNames[(int) $line['flavor_id']] ?? '—') ?></td>
             <td><?= e($sizeNames[(int) $line['size_id']] ?? '—') ?></td>
+            <td><?= e(VendaService::MODES[$line['order_mode'] ?? 'estoque'] ?? '') ?></td>
             <td class="num"><?= (int) $line['qty'] ?></td>
             <td class="num"><?= $status === 'resgate' ? '—' : e(money($price)) ?></td>
             <td class="num"><?= $status === 'resgate' ? '—' : e(money($price * (int) $line['qty'])) ?></td>
@@ -60,7 +69,7 @@ $orderTotal = 0.0;
           </tr>
         <?php endforeach ?>
         </tbody>
-        <tfoot><tr><td colspan="4">Total do pedido</td><td class="num"><?= e(money($orderTotal)) ?></td><td colspan="2"></td></tr></tfoot>
+        <tfoot><tr><td colspan="5">Total do pedido</td><td class="num"><?= e(money($orderTotal)) ?></td><td colspan="2"></td></tr></tfoot>
       </table></div>
     <?php endif ?>
 

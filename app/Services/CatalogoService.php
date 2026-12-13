@@ -16,17 +16,17 @@ final class CatalogoService
 
     public function flavors(bool $onlyActive = false): array
     {
-        return Database::pdo()->query('SELECT id, name, is_active FROM ctl_flavors' . ($onlyActive ? ' WHERE is_active = 1' : '') . ' ORDER BY name')->fetchAll();
+        return Database::pdo()->query('SELECT id, name, description, image_path, is_featured, allow_preorder, lactose_free_ok, is_active FROM ctl_flavors' . ($onlyActive ? ' WHERE is_active = 1' : '') . ' ORDER BY name')->fetchAll();
     }
 
     public function sizes(bool $onlyActive = false): array
     {
-        return Database::pdo()->query('SELECT id, name, volume_ml, packaging_cost, is_active FROM ctl_sizes' . ($onlyActive ? ' WHERE is_active = 1' : '') . ' ORDER BY volume_ml, name')->fetchAll();
+        return Database::pdo()->query('SELECT id, name, volume_ml, line, packaging_cost, is_active FROM ctl_sizes' . ($onlyActive ? ' WHERE is_active = 1' : '') . ' ORDER BY volume_ml, name')->fetchAll();
     }
 
     public function locations(bool $onlyActive = false): array
     {
-        return Database::pdo()->query('SELECT id, name, color, is_default, is_active FROM ctl_locations' . ($onlyActive ? ' WHERE is_active = 1' : '') . ' ORDER BY is_default DESC, name')->fetchAll();
+        return Database::pdo()->query('SELECT id, name, color, is_default, is_active, sells_online FROM ctl_locations' . ($onlyActive ? ' WHERE is_active = 1' : '') . ' ORDER BY is_default DESC, name')->fetchAll();
     }
 
     public function defaultLocationId(): int
@@ -36,21 +36,34 @@ final class CatalogoService
         return (int) $id;
     }
 
-    public function saveFlavor(?int $id, string $name, bool $active): int
+    /** @param array{description?:string,is_featured?:bool,allow_preorder?:bool,lactose_free_ok?:bool}|null $shop dados da vitrine (null mantém os atuais) */
+    public function saveFlavor(?int $id, string $name, bool $active, ?array $shop = null): int
     {
         $name = trim($name);
         if ($name === '' || mb_strlen($name) > 120) throw new DomainException('Informe o nome do sabor (até 120 caracteres).');
-        return $this->persist($id, 'ctl_flavors', ['name' => $name, 'is_active' => $active ? 1 : 0], 'Já existe um sabor com esse nome.');
+        $data = ['name' => $name, 'is_active' => $active ? 1 : 0];
+        if ($shop !== null) {
+            $description = trim((string) ($shop['description'] ?? ''));
+            if (mb_strlen($description) > 255) throw new DomainException('A descrição pode ter até 255 caracteres.');
+            $data += [
+                'description' => $description,
+                'is_featured' => !empty($shop['is_featured']) ? 1 : 0,
+                'allow_preorder' => !empty($shop['allow_preorder']) ? 1 : 0,
+                'lactose_free_ok' => !empty($shop['lactose_free_ok']) ? 1 : 0,
+            ];
+        }
+        return $this->persist($id, 'ctl_flavors', $data, 'Já existe um sabor com esse nome.');
     }
 
-    public function saveSize(?int $id, string $name, int $volume, mixed $packaging, bool $active): int
+    public function saveSize(?int $id, string $name, int $volume, mixed $packaging, bool $active, string $line = 'tradicional'): int
     {
+        if (!in_array($line, ['tradicional', 'zero_lactose'], true)) throw new DomainException('Linha de produto inválida.');
         $name = trim($name);
         $cost = trim((string) $packaging) === '' ? 0.0 : Money::parse($packaging);
         if ($name === '' || mb_strlen($name) > 60) throw new DomainException('Informe o nome do tamanho (até 60 caracteres).');
         if ($volume < 1 || $volume > 100000) throw new DomainException('Informe o volume em mL (de 1 a 100000).');
         if ($cost === null) throw new DomainException('Informe um custo de embalagem válido, por exemplo 0,80.');
-        return $this->persist($id, 'ctl_sizes', ['name' => $name, 'volume_ml' => $volume, 'packaging_cost' => $cost, 'is_active' => $active ? 1 : 0], 'Já existe um tamanho com esse nome.');
+        return $this->persist($id, 'ctl_sizes', ['name' => $name, 'volume_ml' => $volume, 'packaging_cost' => $cost, 'line' => $line, 'is_active' => $active ? 1 : 0], 'Já existe um tamanho com esse nome.');
     }
 
     public function saveLocation(?int $id, string $name, string $color): int
@@ -91,6 +104,80 @@ final class CatalogoService
         if ((int) $others->fetchColumn() < 1) throw new DomainException('É preciso manter ao menos um local ativo.');
         $pdo->prepare('UPDATE ctl_locations SET is_active = 0 WHERE id = ?')->execute([$id]);
         return false;
+    }
+
+    /** Liga ou desliga a exibição do estoque de um local na loja online. */
+    public function toggleOnline(int $id): void
+    {
+        $pdo = Database::pdo();
+        $pdo->prepare('UPDATE ctl_locations SET sells_online = 1 - sells_online WHERE id = ?')->execute([$id]);
+    }
+
+    /** Locais cujo estoque alimenta a loja. Se nenhum estiver marcado, usa o local padrão. */
+    public function onlineLocationIds(): array
+    {
+        $ids = array_map('intval', Database::pdo()->query('SELECT id FROM ctl_locations WHERE is_active = 1 AND sells_online = 1 ORDER BY is_default DESC, id')->fetchAll(\PDO::FETCH_COLUMN));
+        return $ids ?: [$this->defaultLocationId()];
+    }
+
+    /** Preço de vitrine (global, ou do primeiro local online) para sabor/tamanho. */
+    public function shopPrice(array $priceMap, int $flavorId, int $sizeId): ?float
+    {
+        return $priceMap[$flavorId . '|' . $sizeId] ?? null;
+    }
+
+    /**
+     * Vitrine da loja.
+     * disponiveis: sabores com estoque nos locais online, apenas tamanhos com saldo (e preço).
+     * encomenda: [linha => [tamanhos]] e, por sabor, quais linhas ele aceita.
+     * @return array{available:array,preorder:array,sizes_by_line:array,min:array,lead:array}
+     */
+    public function storefront(): array
+    {
+        $pdo = Database::pdo();
+        $locations = $this->onlineLocationIds();
+        $marks = implode(',', array_fill(0, count($locations), '?'));
+        $priceMap = $this->priceMap($locations[0]);
+        $flavors = [];
+        foreach ($this->flavors(true) as $flavor) $flavors[(int) $flavor['id']] = $flavor;
+        $sizes = [];
+        foreach ($this->sizes(true) as $size) $sizes[(int) $size['id']] = $size;
+
+        $stock = $pdo->prepare("SELECT flavor_id, size_id, SUM(qty) AS qty FROM ctl_stock WHERE location_id IN ($marks) GROUP BY flavor_id, size_id HAVING SUM(qty) > 0");
+        $stock->execute($locations);
+        $available = [];
+        foreach ($stock->fetchAll() as $row) {
+            $f = (int) $row['flavor_id'];
+            $z = (int) $row['size_id'];
+            if (!isset($flavors[$f], $sizes[$z]) || !isset($priceMap[$f . '|' . $z])) continue;
+            $available[$f]['flavor'] = $flavors[$f];
+            $available[$f]['sizes'][] = ['size' => $sizes[$z], 'qty' => (int) $row['qty'], 'price' => $priceMap[$f . '|' . $z]];
+        }
+        foreach ($available as &$entry) usort($entry['sizes'], static fn($a, $b) => (int) $a['size']['volume_ml'] <=> (int) $b['size']['volume_ml']);
+        unset($entry);
+        uasort($available, static fn($a, $b) => [-(int) $a['flavor']['is_featured'], $a['flavor']['name']] <=> [-(int) $b['flavor']['is_featured'], $b['flavor']['name']]);
+
+        $preorder = ['tradicional' => [], 'zero_lactose' => []];
+        foreach ($flavors as $f => $flavor) {
+            if ((int) $flavor['allow_preorder'] !== 1) continue;
+            foreach ($sizes as $z => $size) {
+                $line = $size['line'];
+                if ($line === 'zero_lactose' && (int) $flavor['lactose_free_ok'] !== 1) continue;
+                if (!isset($priceMap[$f . '|' . $z])) continue;
+                $preorder[$line][$f]['flavor'] = $flavor;
+                $preorder[$line][$f]['sizes'][] = ['size' => $size, 'price' => $priceMap[$f . '|' . $z]];
+            }
+        }
+        foreach ($preorder as &$list) foreach ($list as &$entry) usort($entry['sizes'], static fn($a, $b) => (int) $a['size']['volume_ml'] <=> (int) $b['size']['volume_ml']);
+        unset($list, $entry);
+
+        $settings = new SettingsService();
+        return [
+            'available' => $available,
+            'preorder' => $preorder,
+            'min' => ['tradicional' => max(1, (int) $settings->get('min_order_tradicional', '1')), 'zero_lactose' => max(1, (int) $settings->get('min_order_zero_lactose', '1'))],
+            'lead' => ['stock' => max(0, (int) $settings->get('lead_days_stock', '1')), 'preorder' => max(0, (int) $settings->get('lead_days_preorder', '5'))],
+        ];
     }
 
     public function toggleActive(string $table, int $id): void

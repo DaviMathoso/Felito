@@ -139,10 +139,55 @@ final class InventoryService
 
     // ------------------------------------------------------------------ usados por vendas e produção
 
-    public function consume(int $locationId, int $flavorId, int $sizeId, int $qty, string $note, int $saleId, int $orderNo, ?int $userId): void
+    public function consume(int $locationId, int $flavorId, int $sizeId, int $qty, string $note, int $saleId, int $orderNo, ?int $userId, ?int $batchId = null): void
     {
         $this->bump($locationId, $flavorId, $sizeId, -$qty);
-        $this->log('venda', $locationId, null, $flavorId, $sizeId, $qty, $note, $saleId, $orderNo, null, $userId);
+        $this->log('venda', $locationId, null, $flavorId, $sizeId, $qty, $note, $saleId, $orderNo, $batchId, $userId);
+    }
+
+    /** Saldo de um item em um local. Com $lock, trava a linha até o fim da transação (checagem antes de vender). */
+    public function available(int $locationId, int $flavorId, int $sizeId, bool $lock = false): int
+    {
+        $stmt = Database::pdo()->prepare('SELECT qty FROM ctl_stock WHERE location_id = ? AND flavor_id = ? AND size_id = ?' . ($lock ? ' FOR UPDATE' : ''));
+        $stmt->execute([$locationId, $flavorId, $sizeId]);
+        $qty = $stmt->fetchColumn();
+        return $qty === false ? 0 : (int) $qty;
+    }
+
+    /**
+     * Estoque organizado por sabor, com tamanhos, valor de custo e valor comercial (qtd × preço de venda).
+     * Preço = tabela do local (ou global). Custo = valor unitário médio registrado na produção.
+     * @return array{rows:array,total_qty:int,total_cost:float,total_sale:float}
+     */
+    public function valuation(?int $locationId = null): array
+    {
+        $catalog = new CatalogoService();
+        $sql = 'SELECT st.location_id, st.flavor_id, f.name AS flavor_name, st.size_id, z.name AS size_name, z.volume_ml,
+                       l.name AS location_name, st.qty, st.unit_value
+                FROM ctl_stock st
+                JOIN ctl_flavors f ON f.id = st.flavor_id JOIN ctl_sizes z ON z.id = st.size_id JOIN ctl_locations l ON l.id = st.location_id
+                WHERE st.qty > 0' . ($locationId ? ' AND st.location_id = ?' : '') . ' ORDER BY f.name, z.volume_ml, l.name';
+        $stmt = Database::pdo()->prepare($sql);
+        $stmt->execute($locationId ? [$locationId] : []);
+        $maps = [];
+        $rows = [];
+        $totalQty = 0;
+        $totalCost = 0.0;
+        $totalSale = 0.0;
+        foreach ($stmt->fetchAll() as $r) {
+            $loc = (int) $r['location_id'];
+            $maps[$loc] ??= $catalog->priceMap($loc);
+            $price = $maps[$loc][$r['flavor_id'] . '|' . $r['size_id']] ?? null;
+            $qty = (int) $r['qty'];
+            $cost = $qty * (float) $r['unit_value'];
+            $sale = $price === null ? 0.0 : $qty * $price;
+            $rows[$r['flavor_id']]['name'] = $r['flavor_name'];
+            $rows[$r['flavor_id']]['sizes'][] = ['size' => $r['size_name'], 'location' => $r['location_name'], 'qty' => $qty, 'unit_price' => $price, 'cost_value' => $cost, 'sale_value' => $sale];
+            $totalQty += $qty;
+            $totalCost += $cost;
+            $totalSale += $sale;
+        }
+        return ['rows' => $rows, 'total_qty' => $totalQty, 'total_cost' => $totalCost, 'total_sale' => $totalSale];
     }
 
     public function restore(int $locationId, int $flavorId, int $sizeId, int $qty, string $note, int $saleId, int $orderNo, ?int $userId): void

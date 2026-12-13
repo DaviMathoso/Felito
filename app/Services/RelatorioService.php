@@ -10,6 +10,44 @@ final class RelatorioService
 {
     private const VALID = "s.status NOT IN ('cancelado', 'resgate')";
 
+    /**
+     * Painel gerencial por período (data da venda). Faturamento = vendas efetivas (sem cancelados e resgates);
+     * Recebido = linhas pagas; A receber = não pagas e não canceladas. Cada linha vem uma única vez de ctl_sales,
+     * então pedidos da loja, manuais e importados nunca são contados em duplicidade.
+     */
+    public function dashboard(string $from, string $to): array
+    {
+        $pdo = Database::pdo();
+        $range = 's.sale_date BETWEEN ? AND ?';
+        $p = [$from, $to];
+        $run = static function (string $sql, array $params) use ($pdo): array {
+            $stmt = $pdo->prepare($sql);
+            $stmt->execute($params);
+            return $stmt->fetchAll();
+        };
+        $k = $run("SELECT COALESCE(SUM(s.qty * s.unit_price), 0) AS revenue, COALESCE(SUM(s.qty), 0) AS units, COUNT(DISTINCT s.order_no) AS orders,
+                          COALESCE(SUM(CASE WHEN s.paid = 1 THEN s.qty * s.unit_price END), 0) AS received
+                   FROM ctl_sales s WHERE $range AND " . self::VALID, $p)[0];
+        $pending = (float) $run('SELECT COALESCE(SUM(s.qty * s.unit_price), 0) AS v FROM ctl_sales s WHERE ' . $range . ' AND ' . VendaService::UNPAID_SQL, $p)[0]['v'];
+        $orders = (int) $k['orders'];
+        $kpis = ['revenue' => (float) $k['revenue'], 'received' => (float) $k['received'], 'pending' => $pending, 'units' => (int) $k['units'],
+                 'orders' => $orders, 'ticket' => $orders > 0 ? (float) $k['revenue'] / $orders : 0.0];
+        return [
+            'kpis' => $kpis,
+            'by_month' => $run("SELECT DATE_FORMAT(s.sale_date, '%Y-%m') AS ym, SUM(s.qty * s.unit_price) AS revenue, SUM(CASE WHEN s.paid = 1 THEN s.qty * s.unit_price END) AS received, SUM(s.qty) AS units
+                                FROM ctl_sales s WHERE $range AND " . self::VALID . ' GROUP BY ym ORDER BY ym', $p),
+            'by_size' => $run("SELECT z.name AS label, SUM(s.qty) AS units, SUM(s.qty * s.unit_price) AS revenue FROM ctl_sales s JOIN ctl_sizes z ON z.id = s.size_id
+                               WHERE $range AND " . self::VALID . ' GROUP BY z.id, z.name, z.volume_ml ORDER BY z.volume_ml', $p),
+            'by_flavor' => $run("SELECT f.name AS label, SUM(s.qty) AS units, SUM(s.qty * s.unit_price) AS revenue FROM ctl_sales s JOIN ctl_flavors f ON f.id = s.flavor_id
+                                 WHERE $range AND " . self::VALID . ' GROUP BY f.id, f.name ORDER BY units DESC, f.name LIMIT 15', $p),
+            'by_client' => $run("SELECT c.name AS label, COUNT(DISTINCT s.order_no) AS orders, SUM(s.qty) AS units, SUM(s.qty * s.unit_price) AS revenue FROM ctl_sales s JOIN ctl_clients c ON c.id = s.client_id
+                                 WHERE $range AND " . self::VALID . ' GROUP BY c.id, c.name ORDER BY revenue DESC LIMIT 10', $p),
+            'by_status' => $run("SELECT s.status AS label, COUNT(*) AS n, SUM(s.qty * s.unit_price) AS value FROM ctl_sales s WHERE $range GROUP BY s.status", $p),
+            'by_channel' => $run("SELECT o.channel AS label, COUNT(DISTINCT s.order_no) AS orders, SUM(s.qty * s.unit_price) AS revenue FROM ctl_sales s JOIN ctl_orders o ON o.id = s.order_id
+                                  WHERE $range AND " . self::VALID . ' GROUP BY o.channel', $p),
+        ];
+    }
+
     public function overview(): array
     {
         $pdo = Database::pdo();

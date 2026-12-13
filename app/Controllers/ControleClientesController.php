@@ -25,7 +25,7 @@ final class ControleClientesController
                 $action = (string) ($_POST['action'] ?? '');
                 $id = (int) ($_POST['client_id'] ?? 0);
                 if ($action === 'save') {
-                    $clients->save($id > 0 ? $id : null, (string) ($_POST['client_name'] ?? ''), (string) ($_POST['client_phone'] ?? ''));
+                    $clients->save($id > 0 ? $id : null, (string) ($_POST['client_name'] ?? ''), (string) ($_POST['client_phone'] ?? ''), (string) ($_POST['client_email'] ?? ''), (string) ($_POST['client_address'] ?? ''));
                     \flash('success', 'Cliente salvo.');
                 } elseif ($action === 'delete') {
                     $clients->delete($id);

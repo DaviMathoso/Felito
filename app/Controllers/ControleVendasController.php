@@ -70,6 +70,12 @@ final class ControleVendasController
                 'client_phone' => mb_substr(trim((string) ($_POST['client_phone'] ?? '')), 0, 30),
                 'location_id' => (int) ($_POST['location_id'] ?? 0),
                 'sale_date' => (string) ($_POST['sale_date'] ?? ''),
+                'client_email' => mb_substr(trim((string) ($_POST['client_email'] ?? '')), 0, 190),
+                'pickup_date' => (string) ($_POST['pickup_date'] ?? ''),
+                'delivery_method' => ($_POST['delivery_method'] ?? '') === 'entrega' ? 'entrega' : 'retirada',
+                'delivery_address' => mb_substr(trim((string) ($_POST['delivery_address'] ?? '')), 0, 255),
+                'note' => mb_substr(trim((string) ($_POST['note'] ?? '')), 0, 500),
+                'channel' => 'manual',
             ];
             $action = (string) ($_POST['action'] ?? '');
             try {
@@ -78,6 +84,7 @@ final class ControleVendasController
                         'flavor_id' => (int) ($_POST['flavor_id'] ?? 0), 'size_id' => (int) ($_POST['size_id'] ?? 0),
                         'qty' => (int) ($_POST['qty'] ?? 0), 'unit_price' => trim((string) ($_POST['unit_price'] ?? '')),
                         'status' => (string) ($_POST['status'] ?? 'a_fazer'),
+                        'order_mode' => (string) ($_POST['order_mode'] ?? 'estoque'),
                     ];
                     (new VendaService())->normalizeLine($line, $cart['head']['location_id'] ?: $catalog->defaultLocationId());
                     if (count($cart['lines']) >= 60) throw new DomainException('Um pedido pode ter no máximo 60 itens.');
@@ -161,11 +168,22 @@ final class ControleVendasController
         Csv::download('felito-vendas-' . date('Ymd') . '.csv', $planilha->salesRows($this->filterFrom($_GET)));
     }
 
+    /** Importação em duas etapas: prévia (nada é gravado) e confirmação. */
     public function import(): void
     {
         $admin = \requireAdmin();
         \verifyCsrf();
+        $planilha = new PlanilhaService();
         try {
+            if (($_POST['action'] ?? '') === 'confirm') {
+                $pending = $_SESSION['ctl_import'] ?? null;
+                if (!$pending) throw new DomainException('A prévia expirou. Envie o arquivo novamente.');
+                $result = $planilha->importSales($pending['content'], $pending['ext'], (int) $pending['location_id'], (bool) $pending['adjust'], (int) $admin['id'], false, !empty($_POST['allow_duplicates']));
+                unset($_SESSION['ctl_import']);
+                \flash('success', "Importação concluída: {$result['imported']} registro(s) importado(s), {$result['duplicates']} duplicado(s) e {$result['skipped']} ignorado(s) no total.");
+                foreach ($result['notes'] as $note) \flash('info', $note);
+                \redirect('/gestor/controle?month=all');
+            }
             $file = $_FILES['file'] ?? null;
             if (!$file || (int) ($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK || !is_uploaded_file((string) $file['tmp_name'])) {
                 throw new DomainException('Escolha um arquivo .csv ou .json para importar.');
@@ -175,12 +193,18 @@ final class ControleVendasController
             if (!in_array($extension, ['csv', 'json'], true)) throw new DomainException('Use um arquivo .csv ou .json.');
             $content = (string) file_get_contents((string) $file['tmp_name']);
 
-            $planilha = new PlanilhaService();
-            $result = ($_POST['tipo'] ?? '') === 'clientes'
-                ? $planilha->importClients($content, $extension)
-                : $planilha->importSales($content, $extension, (int) ($_POST['location_id'] ?? 0), !empty($_POST['adjust_stock']), (int) $admin['id']);
-            \flash('success', "Importação concluída: {$result['imported']} registro(s) importado(s) e {$result['skipped']} ignorado(s).");
-            foreach ($result['notes'] as $note) \flash('info', $note);
+            if (($_POST['tipo'] ?? '') === 'clientes') {
+                $result = $planilha->importClients($content, $extension);
+                \flash('success', "Importação concluída: {$result['imported']} registro(s) importado(s) e {$result['skipped']} ignorado(s).");
+                foreach ($result['notes'] as $note) \flash('info', $note);
+                \redirect('/gestor/controle?month=all');
+            }
+            $locationId = (int) ($_POST['location_id'] ?? 0);
+            $adjust = !empty($_POST['adjust_stock']);
+            $preview = $planilha->importSales($content, $extension, $locationId, $adjust, (int) $admin['id'], true, false);
+            $_SESSION['ctl_import'] = ['content' => $content, 'ext' => $extension, 'location_id' => $locationId, 'adjust' => $adjust, 'name' => (string) $file['name']];
+            \view('controle_importar', ['title' => 'Prévia da importação — Felito', 'preview' => $preview, 'fileName' => (string) $file['name'], 'adjust' => $adjust]);
+            return;
         } catch (DomainException $error) {
             \flash('error', $error->getMessage());
         }

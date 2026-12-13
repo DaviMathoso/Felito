@@ -43,6 +43,10 @@ final class ControleEstoqueController
                         $catalog->setDefaultLocation((int) ($_POST['location_id'] ?? 0));
                         \flash('success', 'Local padrão atualizado.');
                         break;
+                    case $action === 'loc_online':
+                        $catalog->toggleOnline((int) ($_POST['location_id'] ?? 0));
+                        \flash('success', 'Exibição na loja online atualizada.');
+                        break;
                     case $action === 'loc_toggle':
                         \flash('success', $catalog->toggleLocation((int) ($_POST['location_id'] ?? 0)) ? 'Local ativado.' : 'Local desativado.');
                         break;
@@ -73,7 +77,17 @@ final class ControleEstoqueController
                             'note' => mb_substr(trim((string) ($_POST['note'] ?? '')), 0, 200),
                         ];
                         if ($action === 'add') {
-                            $line = ['flavor_id' => (int) ($_POST['flavor_id'] ?? 0), 'size_id' => (int) ($_POST['size_id'] ?? 0), 'qty' => (int) ($_POST['qty'] ?? 0), 'unit_price' => trim((string) ($_POST['unit_price'] ?? ''))];
+                            $line = ['flavor_id' => (int) ($_POST['flavor_id'] ?? 0), 'size_id' => (int) ($_POST['size_id'] ?? 0), 'qty' => (int) ($_POST['qty'] ?? 0), 'unit_price' => trim((string) ($_POST['unit_price'] ?? '')), 'sale_id' => (int) ($_POST['sale_id'] ?? 0)];
+                            if ($line['sale_id'] > 0) {
+                                // lote para uma encomenda: sabor e tamanho vêm do pedido; a quantidade nunca fica abaixo da encomenda
+                                $target = null;
+                                foreach ($production->pendingPreorders() as $pending) if ((int) $pending['id'] === $line['sale_id']) $target = $pending;
+                                if (!$target) throw new DomainException('Essa encomenda não está mais aguardando produção.');
+                                $line['flavor_id'] = (int) $target['flavor_id'];
+                                $line['size_id'] = (int) $target['size_id'];
+                                $line['qty'] = max($line['qty'], (int) $target['qty']);
+                                foreach ($batch['lines'] as $existing) if ((int) ($existing['sale_id'] ?? 0) === $line['sale_id']) throw new DomainException('Essa encomenda já está no lote.');
+                            }
                             if ($line['flavor_id'] < 1 || $line['size_id'] < 1 || $line['qty'] < 1 || $line['qty'] > 99999) throw new DomainException('Escolha sabor, tamanho e uma quantidade de 1 a 99999.');
                             if (count($batch['lines']) >= 80) throw new DomainException('Um lote pode ter no máximo 80 itens.');
                             $batch['lines'][] = $line;
@@ -114,6 +128,7 @@ final class ControleEstoqueController
             $data += [
                 'locationFilter' => $locationFilter,
                 'totals' => $stock->locationTotals(),
+                'valuation' => $stock->valuation($locationFilter ?: null),
                 'grid' => $stock->flavorGrid($locationFilter ?: null),
                 'matrix' => $stock->matrix($locationFilter ?: null),
                 'editingLocation' => !empty($_GET['editar_local']) ? $this->findLocation($catalog, (int) $_GET['editar_local']) : null,
@@ -133,6 +148,7 @@ final class ControleEstoqueController
                 'nextBatchNo' => $production->nextNumber(),
                 'batches' => $production->list(),
                 'defaultLocation' => $catalog->defaultLocationId(),
+                'pending' => $production->pendingPreorders(),
             ];
         } else {
             $data += [

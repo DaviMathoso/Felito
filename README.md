@@ -33,7 +33,7 @@ No painel do gestor, atualize cada pedido na ordem Recebido → Em preparo → P
 
 ## Controle de vendas do cliente (gestor)
 
-O painel do gestor reúne o controle de vendas que o cliente usava antes (planilha/app próprio), agora ligado ao mesmo banco e ao mesmo login do gestor. Acesse **Gestor → Controle de vendas** (`/gestor/controle`). As tabelas começam com `ctl_` e **não mexem** nos pedidos nem no estoque da loja online.
+O painel do gestor reúne o controle de vendas que o cliente usava antes (planilha/app próprio), agora ligado ao mesmo banco e ao mesmo login do gestor. Acesse **Gestor → Controle de vendas** (`/gestor/controle`). As tabelas `ctl_` são agora a **fonte única** de sabores, preços, estoque, clientes e pedidos: a loja online grava seus pedidos nelas (canal `loja`) e `orders` serve só de espelho para Meus pedidos e pontos. Detalhes em `docs/integracao-pedidos-producao.md`.
 
 | Tela | O que faz |
 |---|---|
@@ -60,6 +60,8 @@ docker compose exec db sh -c 'mariadb --default-character-set=utf8mb4 -u"$MARIAD
 ```
 
 Bancos novos já recebem as tabelas pelo `database/schema.sql`.
+
+**Integração loja × controle (migration 003):** rode também `database/migrations/003_integracao_pedidos_producao.sql`. A loja passa a usar o estoque, os preços e os clientes do controle; veja `docs/integracao-pedidos-producao.md` (regras, rastreabilidade, testes) e `docs/importacao.md` (importação de histórico).
 
 ## Gerenciar o ambiente
 

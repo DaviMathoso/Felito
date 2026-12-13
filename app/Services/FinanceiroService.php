@@ -24,7 +24,7 @@ final class FinanceiroService
             array_push($params, $like, $like);
         }
         $stmt = Database::pdo()->prepare(
-            'SELECT s.id, s.order_no, s.sale_date, s.qty, s.unit_price, s.status, s.client_id,
+            'SELECT s.id, s.order_no, s.sale_date, s.qty, s.unit_price, s.status, s.paid, s.order_mode, s.client_id,
                     c.name AS client_name, c.phone AS client_phone, f.name AS flavor_name, z.name AS size_name, l.name AS location_name
              FROM ctl_sales s
              JOIN ctl_clients c ON c.id = s.client_id
@@ -41,7 +41,7 @@ final class FinanceiroService
             $clients[$id] ??= ['id' => $id, 'name' => $line['client_name'], 'phone' => $line['client_phone'], 'lines' => [], 'to_receive' => 0.0, 'to_deliver' => 0];
             $clients[$id]['lines'][] = $line;
             $value = (float) $line['qty'] * (float) $line['unit_price'];
-            if (in_array($line['status'], VendaService::OPEN, true)) $clients[$id]['to_receive'] += $value;
+            if ((int) $line['paid'] === 0 && in_array($line['status'], VendaService::OPEN, true) && (float) $line['unit_price'] > 0) $clients[$id]['to_receive'] += $value;
             if (in_array($line['status'], VendaService::PENDING, true)) $clients[$id]['to_deliver'] += (int) $line['qty'];
         }
         usort($clients, static fn($a, $b) => $b['to_receive'] <=> $a['to_receive'] ?: strcasecmp((string) $a['name'], (string) $b['name']));
@@ -71,8 +71,8 @@ final class FinanceiroService
     {
         return match ($tab) {
             'entregar' => "s.status IN ('a_fazer', 'a_entregar')",
-            'todas' => "s.status IN ('a_fazer', 'a_entregar', 'entregue')",
-            default => "s.status IN ('a_fazer', 'a_entregar', 'entregue') AND s.qty * s.unit_price > 0",
+            'todas' => "(s.status IN ('a_fazer', 'a_entregar') OR (" . VendaService::UNPAID_SQL . '))',
+            default => VendaService::UNPAID_SQL,
         };
     }
 }
