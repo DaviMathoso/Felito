@@ -14,7 +14,43 @@ $bar = static function (float $value, float $max): string {
   <?php require BASE_PATH . '/views/controle_nav.php'; ?>
   <nav class="tab-nav" aria-label="Seções dos relatórios"><?php foreach ($tabs as $key => $label): ?><a<?= $tab === $key ? ' class="active" aria-current="page"' : '' ?> href="/gestor/controle/relatorios?aba=<?= e($key) ?>"><?= e($label) ?></a><?php endforeach ?></nav>
 
-<?php if ($tab === 'visao'): $o = $overview; $maxRevenue = max(array_column($o['series'], 'revenue') ?: [0]); ?>
+<?php if ($tab === 'painel'): $d = $dash; $k = $d['kpis'];
+    $maxOf = static fn(array $rows, string $key): float => (float) max(array_map(static fn($r) => (float) $r[$key], $rows) ?: [0]);
+    $channels = ['loja' => 'Loja online', 'manual' => 'Manual', 'importado' => 'Importado']; ?>
+  <section class="panel filter-panel"><form method="get" action="/gestor/controle/relatorios" class="filter-form"><input type="hidden" name="aba" value="painel">
+    <label for="de">De</label><input id="de" name="de" type="date" value="<?= e($from) ?>"><label for="ate">Até</label><input id="ate" name="ate" type="date" value="<?= e($to) ?>">
+    <button class="button button-outline button-small" type="submit">Aplicar período</button></form></section>
+  <div class="stat-grid stat-grid-4">
+    <article class="panel stat-card"><span class="eyebrow">Faturamento</span><strong><?= e(money($k['revenue'])) ?></strong><small>Vendas efetivas no período</small></article>
+    <article class="panel stat-card"><span class="eyebrow">Recebido</span><strong><?= e(money($k['received'])) ?></strong><small>Itens já pagos</small></article>
+    <article class="panel stat-card"><span class="eyebrow">A receber</span><strong><?= e(money($k['pending'])) ?></strong><small>Não pagos (exceto cancelados)</small></article>
+    <article class="panel stat-card"><span class="eyebrow">Pedidos · Ticket médio</span><strong><?= (int) $k['orders'] ?> · <?= e(money($k['ticket'])) ?></strong><small><?= (int) $k['units'] ?> unidade(s) vendidas</small></article>
+  </div>
+  <?php $maxM = $maxOf($d['by_month'], 'revenue'); ?>
+  <section class="panel manager-form-panel"><div class="eyebrow"><span class="dot"></span>Evolução</div><h2>Faturamento e recebimento por mês</h2>
+    <?php if (!$d['by_month']): ?><p class="muted-copy">Sem vendas no período.</p><?php else: ?><div class="chart-columns"><?php foreach ($d['by_month'] as $m): $h = $maxM > 0 ? max(2.0, round((float) $m['revenue'] / $maxM * 150, 1)) : 2; $hr = $maxM > 0 ? max(0.0, round((float) $m['received'] / $maxM * 150, 1)) : 0; ?>
+      <div class="chart-col"><span><?= e(money($m['revenue'])) ?></span><div class="bar" style="height: <?= $h ?>px" title="Faturado"><div class="bar-received" style="height: <?= $hr ?>px" title="Recebido"></div></div><span><?= e($monthLabel($m['ym'])) ?></span></div>
+    <?php endforeach ?></div><p class="field-help">Barra clara: faturado · parte escura: recebido.</p><?php endif ?>
+  </section>
+  <div class="manager-grid">
+    <?php foreach ([['Por tamanho', $d['by_size'], 'units', 'un.'], ['Por sabor (mais vendidos)', $d['by_flavor'], 'units', 'un.']] as [$heading, $rows, $key, $unit]): $mx = $maxOf($rows, $key); ?>
+    <section class="panel manager-form-panel"><div class="eyebrow"><span class="dot"></span><?= e($heading) ?></div>
+      <?php if (!$rows): ?><p class="muted-copy">Sem dados.</p><?php endif ?>
+      <?php foreach ($rows as $r): ?><div class="rank-row"><span><?= e($r['label']) ?></span><?= $bar((float) $r[$key], $mx) ?><strong><?= (int) $r[$key] ?> <?= $unit ?> · <?= e(money($r['revenue'])) ?></strong></div><?php endforeach ?>
+    </section>
+    <?php endforeach ?>
+    <?php $mxc = $maxOf($d['by_client'], 'revenue'); ?>
+    <section class="panel manager-form-panel"><div class="eyebrow"><span class="dot"></span>Por cliente (top 10)</div>
+      <?php if (!$d['by_client']): ?><p class="muted-copy">Sem dados.</p><?php endif ?>
+      <?php foreach ($d['by_client'] as $r): ?><div class="rank-row"><span><?= e($r['label']) ?></span><?= $bar((float) $r['revenue'], $mxc) ?><strong><?= e(money($r['revenue'])) ?> · <?= (int) $r['orders'] ?> ped.</strong></div><?php endforeach ?>
+    </section>
+    <section class="panel manager-form-panel"><div class="eyebrow"><span class="dot"></span>Situação e canal</div>
+      <div class="alert-chips"><?php foreach ($d['by_status'] as $r): ?><span class="status status-ctl-<?= e($r['label']) ?>"><?= e(VendaService::label($r['label'])) ?>: <?= (int) $r['n'] ?></span><?php endforeach ?></div>
+      <div class="alert-chips"><?php foreach ($d['by_channel'] as $r): ?><span class="tag"><?= e($channels[$r['label']] ?? $r['label']) ?>: <?= (int) $r['orders'] ?> ped. · <?= e(money($r['revenue'])) ?></span><?php endforeach ?></div>
+      <p class="field-help">Cancelados não entram no faturamento. Resgates de fidelidade (valor zero) aparecem na situação, mas não como venda.</p>
+    </section>
+  </div>
+<?php elseif ($tab === 'visao'): $o = $overview; $maxRevenue = max(array_column($o['series'], 'revenue') ?: [0]); ?>
   <div class="stat-grid stat-grid-4">
     <article class="panel stat-card"><span class="eyebrow">Faturamento total</span><strong><?= e(money($o['revenue'])) ?></strong><small><?= (int) $o['orders'] ?> pedido(s)</small></article>
     <article class="panel stat-card"><span class="eyebrow">Unidades vendidas</span><strong><?= (int) $o['units'] ?></strong><small>Todo o histórico</small></article>

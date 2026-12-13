@@ -9,6 +9,7 @@ use App\Controllers\{ControleCatalogoController, ControleClientesController, Con
 
 $routes = [
     'GET /' => [CatalogController::class, 'index'],
+    'POST /carrinho/adicionar' => [OrderController::class, 'add'],
     'GET /carrinho' => [OrderController::class, 'cart'],
     'POST /carrinho' => [OrderController::class, 'cart'],
     'GET /checkout' => [OrderController::class, 'checkout'],

@@ -63,13 +63,26 @@ final class ProducaoService
         $ids = array_column($batches, 'id');
         $in = implode(',', array_fill(0, count($ids), '?'));
         $stmt = Database::pdo()->prepare(
-            "SELECT i.batch_id, i.qty, i.unit_price, i.unit_cost, f.name AS flavor_name, z.name AS size_name
+            "SELECT i.id, i.batch_id, i.qty, i.unit_price, i.unit_cost, f.name AS flavor_name, z.name AS size_name
              FROM ctl_batch_items i JOIN ctl_flavors f ON f.id = i.flavor_id JOIN ctl_sizes z ON z.id = i.size_id
              WHERE i.batch_id IN ($in) ORDER BY f.name, z.volume_ml"
         );
         $stmt->execute($ids);
         $items = [];
-        foreach ($stmt->fetchAll() as $item) $items[$item['batch_id']][] = $item;
+        $alloc = Database::pdo()->prepare(
+            "SELECT a.batch_item_id, a.qty, s.id AS sale_id, s.order_no, s.status, c.name AS client_name, c.phone AS client_phone, c.email AS client_email
+             FROM ctl_batch_allocations a JOIN ctl_batch_items i ON i.id = a.batch_item_id JOIN ctl_sales s ON s.id = a.sale_id JOIN ctl_clients c ON c.id = s.client_id
+             WHERE i.batch_id IN ($in) ORDER BY s.order_no"
+        );
+        $alloc->execute($ids);
+        $byItem = [];
+        foreach ($alloc->fetchAll() as $row) $byItem[$row['batch_item_id']][] = $row;
+        foreach ($stmt->fetchAll() as $item) {
+            $item['allocations'] = $byItem[$item['id']] ?? [];
+            $item['allocated'] = array_sum(array_map(static fn($a) => (int) $a['qty'], $item['allocations']));
+            $item['surplus'] = (int) $item['qty'] - $item['allocated'];
+            $items[$item['batch_id']][] = $item;
+        }
         foreach ($batches as &$batch) $batch['items'] = $items[$batch['id']] ?? [];
         unset($batch);
         return $batches;
@@ -101,7 +114,7 @@ final class ProducaoService
             $qty = filter_var($raw['qty'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 99999]]);
             if ($flavorId < 1 || $sizeId < 1 || $qty === false) throw new DomainException('Há um item do lote com sabor, tamanho ou quantidade inválidos.');
             $price = Money::parse($raw['unit_price'] ?? '') ?? ($prices[$flavorId . '|' . $sizeId] ?? 0.0);
-            $lines[] = ['flavor_id' => $flavorId, 'size_id' => $sizeId, 'qty' => $qty, 'unit_price' => $price];
+            $lines[] = ['flavor_id' => $flavorId, 'size_id' => $sizeId, 'qty' => $qty, 'unit_price' => $price, 'sale_id' => max(0, (int) ($raw['sale_id'] ?? 0))];
         }
 
         return (int) Transaction::run(function () use ($in, $date, $locationId, $cost, $note, $lines, $userId): int {
@@ -123,12 +136,59 @@ final class ProducaoService
             foreach ($lines as $line) {
                 $unitCost = $costs[$line['size_id']] ?? null;
                 $insert->execute([$batchId, $line['flavor_id'], $line['size_id'], $line['qty'], $line['unit_price'], $unitCost]);
+                $batchItemId = (int) $pdo->lastInsertId();
                 // o valor da unidade em estoque é o custo; sem custo informado, usa o preço de venda
                 $this->stock->entry($locationId, $line['flavor_id'], $line['size_id'], $line['qty'], $unitCost ?? $line['unit_price'], "Lote $number", $userId, $batchId);
+                if ($line['sale_id'] > 0) $this->allocate($batchItemId, $line, $batchId, (int) $number, $locationId, $userId);
             }
             (new SettingsService())->ensureAbove('next_batch_no', $number);
             return $batchId;
         });
+    }
+
+    /**
+     * Destina unidades de um item do lote a uma linha de encomenda: o saldo entra no estoque (já feito) e a quantidade
+     * da encomenda sai na hora (separação), sem baixa duplicada. O que sobrar continua disponível no estoque geral.
+     */
+    private function allocate(int $batchItemId, array $line, int $batchId, int $batchNo, int $locationId, ?int $userId): void
+    {
+        $pdo = Database::pdo();
+        $stmt = $pdo->prepare('SELECT * FROM ctl_sales WHERE id = ? FOR UPDATE');
+        $stmt->execute([$line['sale_id']]);
+        $sale = $stmt->fetch();
+        if (!$sale || $sale['order_mode'] !== 'encomenda') throw new DomainException('A encomenda escolhida não foi encontrada.');
+        if ((int) $sale['stock_applied'] === 1 || !in_array($sale['status'], ['a_fazer', 'a_entregar'], true)) {
+            throw new DomainException('O pedido #' . $sale['order_no'] . ' já foi atendido ou não está mais aguardando produção.');
+        }
+        if ((int) $sale['flavor_id'] !== $line['flavor_id'] || (int) $sale['size_id'] !== $line['size_id']) {
+            throw new DomainException('O sabor/tamanho do lote não corresponde à encomenda do pedido #' . $sale['order_no'] . '.');
+        }
+        if ($line['qty'] < (int) $sale['qty']) {
+            throw new DomainException('O lote precisa cobrir toda a encomenda do pedido #' . $sale['order_no'] . ' (' . (int) $sale['qty'] . ' un.). Produza ao menos essa quantidade.');
+        }
+        $used = $pdo->prepare('SELECT COALESCE(SUM(a.qty), 0) FROM ctl_batch_allocations a WHERE a.batch_item_id = ?');
+        $used->execute([$batchItemId]);
+        if ((int) $used->fetchColumn() + (int) $sale['qty'] > $line['qty']) {
+            throw new DomainException('A quantidade produzida não cobre todas as encomendas selecionadas para este sabor/tamanho.');
+        }
+        $pdo->prepare('DELETE FROM ctl_batch_allocations WHERE sale_id = ?')->execute([$sale['id']]);
+        $pdo->prepare('INSERT INTO ctl_batch_allocations (batch_item_id, sale_id, qty) VALUES (?, ?, ?)')->execute([$batchItemId, $sale['id'], $sale['qty']]);
+        $pdo->prepare("UPDATE ctl_sales SET location_id = ?, stock_applied = 1, status = 'a_entregar' WHERE id = ?")->execute([$locationId, $sale['id']]);
+        $this->stock->consume($locationId, $line['flavor_id'], $line['size_id'], (int) $sale['qty'], 'Encomenda do pedido #' . $sale['order_no'] . ' (lote ' . $batchNo . ')', (int) $sale['id'], (int) $sale['order_no'], $userId, $batchId);
+        (new OrderService())->syncFromSales((int) $sale['order_no']);
+    }
+
+    /** Linhas de encomenda aguardando produção, para vincular ao registrar um lote. */
+    public function pendingPreorders(): array
+    {
+        return Database::pdo()->query(
+            "SELECT s.id, s.order_no, s.qty, s.flavor_id, s.size_id, s.sale_date, c.name AS client_name, c.phone AS client_phone, c.email AS client_email,
+                    f.name AS flavor_name, z.name AS size_name, o.pickup_date
+             FROM ctl_sales s JOIN ctl_clients c ON c.id = s.client_id JOIN ctl_flavors f ON f.id = s.flavor_id JOIN ctl_sizes z ON z.id = s.size_id
+             LEFT JOIN ctl_orders o ON o.id = s.order_id
+             WHERE s.order_mode = 'encomenda' AND s.stock_applied = 0 AND s.status = 'a_fazer'
+             ORDER BY o.pickup_date IS NULL, o.pickup_date, s.order_no, s.id"
+        )->fetchAll();
     }
 
     /** Corrige dados do lote (número, data, custo e observação) e recalcula o custo unitário dos itens. */
@@ -171,6 +231,17 @@ final class ProducaoService
             $batch->execute([$id]);
             $head = $batch->fetch();
             if (!$head) throw new DomainException('Lote não encontrado.');
+            // encomendas atendidas por este lote voltam a aguardar produção (o estoque que elas consumiram é devolvido)
+            $alloc = $pdo->prepare('SELECT s.* FROM ctl_batch_allocations a JOIN ctl_batch_items i ON i.id = a.batch_item_id JOIN ctl_sales s ON s.id = a.sale_id WHERE i.batch_id = ? FOR UPDATE');
+            $alloc->execute([$id]);
+            foreach ($alloc->fetchAll() as $sale) {
+                if ((int) $sale['stock_applied'] === 1 && $sale['status'] !== 'cancelado') {
+                    $this->stock->restore((int) $sale['location_id'], (int) $sale['flavor_id'], (int) $sale['size_id'], (int) $sale['qty'], 'Exclusão do lote ' . $head['batch_no'] . ': encomenda volta a aguardar', (int) $sale['id'], (int) $sale['order_no'], $userId);
+                }
+                $reopen = in_array($sale['status'], ['a_entregar'], true) ? 'a_fazer' : $sale['status'];
+                $pdo->prepare('UPDATE ctl_sales SET stock_applied = 0, status = ? WHERE id = ?')->execute([$reopen, $sale['id']]);
+                (new OrderService())->syncFromSales((int) $sale['order_no']);
+            }
             $items = $pdo->prepare('SELECT flavor_id, size_id, qty FROM ctl_batch_items WHERE batch_id = ? ORDER BY flavor_id, size_id');
             $items->execute([$id]);
             foreach ($items->fetchAll() as $item) {

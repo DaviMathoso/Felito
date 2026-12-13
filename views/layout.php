@@ -16,7 +16,7 @@ $hasCustomerMenu = in_array($name, ['catalog', 'cart', 'orders'], true);
   <title><?= e($pageTitle) ?></title>
   <link rel="stylesheet" href="/assets/style.css">
 </head>
-<body>
+<body class="<?= in_array($name, ['catalog', 'cart', 'checkout', 'orders'], true) ? 'theme-shop' : 'theme-admin' ?>">
   <div class="blob blob-one" aria-hidden="true"></div>
   <div class="blob blob-two" aria-hidden="true"></div>
   <header class="topbar">

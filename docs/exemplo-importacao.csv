@@ -1,0 +1,4 @@
+pedido;data;cliente;telefone;email;local;tam;qtd;sabor;valor;status
+101;10/03/2025;Maria Souza;41999990000;maria@example.com;;480 mL;2;Doce de Leite;30,00;Pago
+101;10/03/2025;Maria Souza;41999990000;maria@example.com;;240 mL;1;Baunilha;17,00;Pago
+102;2025-04-02;João Lima;41988887777;;;1,5 L;1;Pistache;85,00;Entregue

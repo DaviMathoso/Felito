@@ -18,10 +18,18 @@ $dot = static fn(string $color): string => '<span class="location-dot" style="ba
 
   <section class="panel filter-panel"><form method="get" action="/gestor/controle/estoque" class="filter-form"><input type="hidden" name="aba" value="visao"><label for="loc-filter">Mostrar estoque de</label><select id="loc-filter" name="local"><option value="0">Todos os locais</option><?php foreach ($locations as $location): ?><option value="<?= (int) $location['id'] ?>"<?= $locationFilter === (int) $location['id'] ? ' selected' : '' ?>><?= e($location['name']) ?></option><?php endforeach ?></select><button class="button button-outline button-small" type="submit">Filtrar</button></form></section>
 
-  <section class="panel manager-form-panel"><div class="eyebrow"><span class="dot"></span>Saldo por sabor e tamanho</div>
-    <?php if (!$grid): ?><p class="muted-copy">Nenhum saldo registrado. Lance a primeira produção na aba Produção.</p><?php else: ?>
-    <div class="table-scroll"><table class="data-table"><thead><tr><th>Sabor</th><?php foreach ($sizes as $size): ?><th class="num"><?= e($size['name']) ?></th><?php endforeach ?></tr></thead><tbody>
-      <?php foreach ($grid as $row): ?><tr><td><?= e($row['name']) ?></td><?php foreach ($sizes as $size): $qty = (int) ($row['sizes'][(int) $size['id']] ?? 0); ?><td class="num"><?= $qty === 0 ? '—' : $qtyCell($qty) ?></td><?php endforeach ?></tr><?php endforeach ?>
+  <div class="stat-grid">
+    <article class="panel stat-card"><span class="eyebrow">Unidades em estoque</span><strong><?= (int) $valuation['total_qty'] ?></strong><small>Soma dos locais exibidos</small></article>
+    <article class="panel stat-card"><span class="eyebrow">Valor comercial</span><strong><?= e(money($valuation['total_sale'])) ?></strong><small>Quantidade × preço de venda</small></article>
+    <article class="panel stat-card"><span class="eyebrow">Custo de produção</span><strong><?= e(money($valuation['total_cost'])) ?></strong><small>Quantidade × custo unitário do lote</small></article>
+  </div>
+  <section class="panel manager-form-panel"><div class="eyebrow"><span class="dot"></span>Estoque por sabor</div>
+    <?php if (!$valuation['rows']): ?><p class="muted-copy">Nenhum saldo registrado. Lance a primeira produção na aba Produção.</p><?php else: ?>
+    <div class="table-scroll"><table class="data-table"><thead><tr><th>Sabor</th><th>Tamanho</th><th>Local</th><th class="num">Qtd</th><th class="num">Preço de venda</th><th class="num">Valor de venda</th><th class="num">Custo</th></tr></thead><tbody>
+      <?php foreach ($valuation['rows'] as $flavorRow): foreach ($flavorRow['sizes'] as $i => $r): ?>
+        <tr><td><?= $i === 0 ? '<strong>' . e($flavorRow['name']) . '</strong>' : '' ?></td><td><?= e($r['size']) ?></td><td><?= e($r['location']) ?></td><td class="num"><?= (int) $r['qty'] ?></td><td class="num"><?= $r['unit_price'] === null ? '—' : e(money($r['unit_price'])) ?></td><td class="num"><?= e(money($r['sale_value'])) ?></td><td class="num"><?= e(money($r['cost_value'])) ?></td></tr>
+      <?php endforeach; endforeach ?>
+      <tr><td colspan="3"><strong>Total</strong></td><td class="num"><strong><?= (int) $valuation['total_qty'] ?></strong></td><td></td><td class="num"><strong><?= e(money($valuation['total_sale'])) ?></strong></td><td class="num"><strong><?= e(money($valuation['total_cost'])) ?></strong></td></tr>
     </tbody></table></div>
     <details><summary class="muted-copy">Ver detalhe por local e valor unitário</summary><div class="table-scroll"><table class="data-table"><thead><tr><th>Local</th><th>Sabor</th><th>Tamanho</th><th class="num">Saldo</th><th class="num">Valor unit.</th><th class="num">Valor total</th></tr></thead><tbody>
       <?php foreach ($matrix as $row): ?><tr><td><?= $dot($row['color']) ?><?= e($row['location_name']) ?></td><td><?= e($row['flavor_name']) ?></td><td><?= e($row['size_name']) ?></td><td class="num"><?= $qtyCell((int) $row['qty']) ?></td><td class="num"><?= e(money($row['unit_value'])) ?></td><td class="num"><?= e(money($row['total_value'])) ?></td></tr><?php endforeach ?>
@@ -48,6 +56,7 @@ $dot = static fn(string $color): string => '<span class="location-dot" style="ba
             <td class="actions">
               <a class="button button-outline button-small" href="/gestor/controle/estoque?aba=visao&amp;editar_local=<?= (int) $location['id'] ?>">Editar</a>
               <?php if ((int) $location['is_default'] === 0): ?><form method="post" action="/gestor/controle/estoque" class="inline-form"><?= csrfField() ?><input type="hidden" name="aba" value="visao"><input type="hidden" name="action" value="loc_default"><input type="hidden" name="location_id" value="<?= (int) $location['id'] ?>"><button class="button button-outline button-small" type="submit">Tornar padrão</button></form><?php endif ?>
+              <form method="post" action="/gestor/controle/estoque" class="inline-form"><?= csrfField() ?><input type="hidden" name="aba" value="visao"><input type="hidden" name="action" value="loc_online"><input type="hidden" name="location_id" value="<?= (int) $location['id'] ?>"><button class="button button-outline button-small" type="submit" title="Mostra o estoque deste local na loja online"><?= (int) $location['sells_online'] === 1 ? 'Na loja: sim' : 'Na loja: não' ?></button></form>
               <form method="post" action="/gestor/controle/estoque" class="inline-form"><?= csrfField() ?><input type="hidden" name="aba" value="visao"><input type="hidden" name="action" value="loc_toggle"><input type="hidden" name="location_id" value="<?= (int) $location['id'] ?>"><button class="button button-outline button-small" type="submit"><?= (int) $location['is_active'] === 1 ? 'Desativar' : 'Ativar' ?></button></form>
             </td></tr>
         <?php endforeach ?>
@@ -79,6 +88,7 @@ $dot = static fn(string $color): string => '<span class="location-dot" style="ba
     <div class="field-group"><label for="b-note">Observação</label><input id="b-note" name="note" type="text" maxlength="200" value="<?= e($bh['note']) ?>"></div>
 
     <div class="form-row-end">
+      <?php if (!empty($pending)): ?><div class="field-group"><label for="b-sale">Atender encomenda (opcional)</label><select id="b-sale" name="sale_id"><option value="">Nenhuma — produção para estoque</option><?php foreach ($pending as $p): ?><option value="<?= (int) $p['id'] ?>" data-flavor="<?= (int) $p['flavor_id'] ?>" data-size="<?= (int) $p['size_id'] ?>" data-qty="<?= (int) $p['qty'] ?>">#<?= (int) $p['order_no'] ?> · <?= e($p['client_name']) ?> · <?= e($p['flavor_name']) ?> <?= e($p['size_name']) ?> × <?= (int) $p['qty'] ?><?= $p['pickup_date'] ? ' · p/ ' . e(date('d/m', strtotime($p['pickup_date']))) : '' ?></option><?php endforeach ?></select><span class="field-help">Produza a mais para deixar o excedente no estoque.</span></div><?php endif ?>
       <div class="field-group"><label for="b-flavor">Sabor</label><select id="b-flavor" name="flavor_id"><option value="">Selecione</option><?php foreach ($flavors as $item): ?><option value="<?= (int) $item['id'] ?>"><?= e($item['name']) ?></option><?php endforeach ?></select></div>
       <div class="field-group"><label for="b-size">Tamanho</label><select id="b-size" name="size_id"><option value="">Selecione</option><?php foreach ($sizes as $item): ?><option value="<?= (int) $item['id'] ?>"><?= e($item['name']) ?></option><?php endforeach ?></select></div>
       <div class="field-group"><label for="b-qty">Quantidade</label><input id="b-qty" name="qty" type="number" min="1" max="99999" value="1"></div>
@@ -87,12 +97,12 @@ $dot = static fn(string $color): string => '<span class="location-dot" style="ba
     </div>
 
     <?php if ($batch['lines']): ?>
-      <div class="table-scroll"><table class="data-table"><thead><tr><th>Sabor</th><th>Tamanho</th><th class="num">Qtd</th><th class="num">Preço de venda</th><th class="num">Custo unitário</th><th></th></tr></thead><tbody>
+      <div class="table-scroll"><table class="data-table"><thead><tr><th>Sabor</th><th>Tamanho</th><th class="num">Qtd</th><th class="num">Preço de venda</th><th class="num">Custo unitário</th><th>Encomenda</th><th></th></tr></thead><tbody>
       <?php foreach ($batch['lines'] as $index => $line):
           $typed = \App\Core\Money::parse($line['unit_price'] ?? '');
           $price = $typed ?? ($batchPrices[$line['flavor_id'] . '|' . $line['size_id']] ?? null);
           $cost = $batchCosts[(int) $line['size_id']] ?? null; ?>
-        <tr><td><?= e($flavorNames[(int) $line['flavor_id']] ?? '—') ?></td><td><?= e($sizeNames[(int) $line['size_id']] ?? '—') ?></td><td class="num"><?= (int) $line['qty'] ?></td><td class="num"><?= $price === null ? '—' : e(money($price)) ?></td><td class="num"><?= $cost === null ? '—' : e(money($cost)) ?></td><td class="actions"><button class="button button-danger button-small" type="submit" name="action" value="remove-<?= (int) $index ?>" formnovalidate>Remover</button></td></tr>
+        <tr><td><?= e($flavorNames[(int) $line['flavor_id']] ?? '—') ?></td><td><?= e($sizeNames[(int) $line['size_id']] ?? '—') ?></td><td class="num"><?= (int) $line['qty'] ?></td><td class="num"><?= $price === null ? '—' : e(money($price)) ?></td><td class="num"><?= $cost === null ? '—' : e(money($cost)) ?></td><td><?php $sid = (int) ($line['sale_id'] ?? 0); $label = '—'; foreach ($pending as $p) if ((int) $p['id'] === $sid) $label = '#' . (int) $p['order_no'] . ' ' . $p['client_name']; echo e($label) ?></td><td class="actions"><button class="button button-danger button-small" type="submit" name="action" value="remove-<?= (int) $index ?>" formnovalidate>Remover</button></td></tr>
       <?php endforeach ?>
       </tbody></table></div>
     <?php else: ?><p class="muted-copy">Nenhum item no lote ainda.</p><?php endif ?>
@@ -107,8 +117,10 @@ $dot = static fn(string $color): string => '<span class="location-dot" style="ba
     <?php foreach ($batches as $item): ?>
       <details class="client-group"><summary><span>Lote <?= (int) $item['batch_no'] ?> · <?= e(date('d/m/Y', strtotime((string) $item['batch_date']))) ?> · <?= $dot($item['location_color']) ?><?= e($item['location_name']) ?></span><span><?= (int) $item['units'] ?> un. · custo <?= e(money($item['total_cost'])) ?></span></summary>
         <div class="group-body">
-          <div class="table-scroll"><table class="data-table"><thead><tr><th>Sabor</th><th>Tamanho</th><th class="num">Qtd</th><th class="num">Custo unit.</th></tr></thead><tbody>
-            <?php foreach ($item['items'] as $line): ?><tr><td><?= e($line['flavor_name']) ?></td><td><?= e($line['size_name']) ?></td><td class="num"><?= (int) $line['qty'] ?></td><td class="num"><?= $line['unit_cost'] === null ? '—' : e(money($line['unit_cost'])) ?></td></tr><?php endforeach ?>
+          <div class="table-scroll"><table class="data-table"><thead><tr><th>Sabor</th><th>Tamanho</th><th class="num">Qtd</th><th class="num">Custo unit.</th><th>Destino</th></tr></thead><tbody>
+            <?php foreach ($item['items'] as $line): ?><tr><td><?= e($line['flavor_name']) ?></td><td><?= e($line['size_name']) ?></td><td class="num"><?= (int) $line['qty'] ?></td><td class="num"><?= $line['unit_cost'] === null ? '—' : e(money($line['unit_cost'])) ?></td><td>
+              <?php foreach ($line['allocations'] as $a): ?><div><span class="tag"><?= (int) $a['qty'] ?> un.</span> pedido <a href="/gestor?q=<?= (int) $a['order_no'] ?>">#<?= (int) $a['order_no'] ?></a> · <?= e($a['client_name']) ?><?= $a['client_phone'] !== '' ? ' · ' . e($a['client_phone']) : '' ?><?= $a['client_email'] !== '' ? ' · ' . e($a['client_email']) : '' ?></div><?php endforeach ?>
+              <?= $line['surplus'] > 0 ? '<div><span class="tag">' . (int) $line['surplus'] . ' un.</span> estoque geral' . ($line['allocated'] > 0 ? ' (excedente)' : '') . '</div>' : '' ?></td></tr><?php endforeach ?>
           </tbody></table></div>
           <?php if ($item['note'] !== ''): ?><p class="muted-copy">Obs.: <?= e($item['note']) ?></p><?php endif ?>
           <form method="post" action="/gestor/controle/estoque" class="form-row-end"><?= csrfField() ?><input type="hidden" name="aba" value="producao"><input type="hidden" name="action" value="batch_update"><input type="hidden" name="batch_id" value="<?= (int) $item['id'] ?>">
@@ -160,3 +172,17 @@ $dot = static fn(string $color): string => '<span class="location-dot" style="ba
   </section>
 <?php endif ?>
 </section>
+<script>
+(function () {
+  var sale = document.getElementById('b-sale');
+  if (!sale) return;
+  sale.addEventListener('change', function () {
+    var o = sale.options[sale.selectedIndex];
+    if (!o || !o.dataset.flavor) return;
+    document.getElementById('b-flavor').value = o.dataset.flavor;
+    document.getElementById('b-size').value = o.dataset.size;
+    var q = document.getElementById('b-qty');
+    if (parseInt(q.value, 10) < parseInt(o.dataset.qty, 10)) q.value = o.dataset.qty;
+  });
+})();
+</script>

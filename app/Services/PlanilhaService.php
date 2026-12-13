@@ -16,10 +16,10 @@ final class PlanilhaService
 
     public function salesRows(array $filter): array
     {
-        $rows = [['pedido', 'data', 'cliente', 'telefone', 'local', 'tam', 'qtd', 'sabor', 'valor', 'status']];
+        $rows = [['pedido', 'data', 'cliente', 'telefone', 'local', 'tam', 'qtd', 'sabor', 'valor', 'status', 'pago']];
         foreach ((new VendaService())->listLines($filter, self::MAX_ROWS) as $line) {
             $rows[] = [$line['order_no'], $line['sale_date'], $line['client_name'], $line['client_phone'], $line['location_name'],
-                       $line['size_name'], $line['qty'], $line['flavor_name'], number_format((float) $line['unit_price'], 2, ',', ''), VendaService::label($line['status'])];
+                       $line['size_name'], $line['qty'], $line['flavor_name'], number_format((float) $line['unit_price'], 2, ',', ''), VendaService::label($line['status']), (int) $line['paid'] === 1 ? 'sim' : 'nao'];
         }
         return $rows;
     }
@@ -32,10 +32,14 @@ final class PlanilhaService
     }
 
     /**
-     * Importa lançamentos. Reimportar o mesmo arquivo duplica os registros.
-     * @return array{imported:int,skipped:int,notes:string[]}
+     * Importa (ou simula) lançamentos. Colunas: pedido;data;cliente;telefone;local;tam;qtd;sabor;valor;status (+ opcionais email;pago).
+     * - dryRun: executa tudo numa transação e desfaz no fim; devolve a prévia sem gravar nada.
+     * - Linha idêntica a uma já existente (mesmo pedido, cliente, data, sabor, tamanho e quantidade) é ignorada como duplicada,
+     *   a menos que $allowDuplicates. Número de pedido já usado por outro cliente é conflito e nunca sobrescreve.
+     * - Estoque só é baixado com $adjustStock (histórico antigo normalmente já está refletido no estoque).
+     * @return array{imported:int,skipped:int,duplicates:int,conflicts:int,notes:string[],preview:list<array>}
      */
-    public function importSales(string $content, string $extension, int $locationId, bool $adjustStock, int $userId): array
+    public function importSales(string $content, string $extension, int $locationId, bool $adjustStock, int $userId, bool $dryRun = false, bool $allowDuplicates = false): array
     {
         $records = $this->records($content, $extension, 'items');
         if (count($records) > self::MAX_ROWS) throw new DomainException('O arquivo tem mais de ' . self::MAX_ROWS . ' linhas. Divida em partes menores.');
@@ -50,7 +54,8 @@ final class PlanilhaService
         $location->execute([$locationId]);
         if (!$location->fetchColumn()) throw new DomainException('Escolha o local que receberá os lançamentos importados.');
 
-        return Transaction::run(function () use ($records, $locationId, $adjustStock, $userId, $pdo, $catalog, $clients, $sales, $settings): array {
+        $pdo->beginTransaction();
+        try {
             $locations = [];
             foreach ($catalog->locations() as $row) $locations[$this->key($row['name'])] = (int) $row['id'];
             $flavors = [];
@@ -59,15 +64,20 @@ final class PlanilhaService
             foreach ($catalog->sizes() as $row) $sizes[$this->key($row['name'])] = (int) $row['id'];
 
             $insert = $pdo->prepare(
-                'INSERT INTO ctl_sales (order_no, sale_date, client_id, location_id, flavor_id, size_id, qty, unit_price, status, created_by)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+                'INSERT INTO ctl_sales (order_no, order_id, sale_date, client_id, location_id, flavor_id, size_id, order_mode, qty, unit_price, status, paid, paid_at, created_by)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, \'estoque\', ?, ?, ?, ?, ?, ?)'
             );
-            $imported = 0;
-            $skipped = 0;
-            $notes = [];
+            $orderOwner = $pdo->prepare('SELECT c.name FROM ctl_orders o JOIN ctl_clients c ON c.id = o.client_id WHERE o.order_no = ?');
+            $dup = $pdo->prepare('SELECT 1 FROM ctl_sales WHERE order_no = ? AND client_id = ? AND sale_date = ? AND flavor_id = ? AND size_id = ? AND qty = ? LIMIT 1');
+            $result = ['imported' => 0, 'skipped' => 0, 'duplicates' => 0, 'conflicts' => 0, 'notes' => [], 'preview' => []];
+            $seen = [];
             $highest = 0;
             $autoNumber = null;
             $number = 0;
+            $note = static function (array &$result, string $text): void { if (count($result['notes']) < 12) $result['notes'][] = $text; };
+            $show = static function (array &$result, int $line, string $state, string $reason, string $client, string $what, int $order) : void {
+                if (count($result['preview']) < 25) $result['preview'][] = ['line' => $line, 'state' => $state, 'reason' => $reason, 'client' => $client, 'what' => $what, 'order' => $order];
+            };
 
             foreach ($records as $record) {
                 $number++;
@@ -76,9 +86,33 @@ final class PlanilhaService
                 $sizeName = trim((string) ($record['tam'] ?? ''));
                 $qty = filter_var($record['qtd'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 9999]]);
                 $status = $this->statusFrom((string) ($record['status'] ?? ''));
-                if ($clientName === '' || $flavorName === '' || $sizeName === '' || $qty === false || $status === null) {
-                    $skipped++;
-                    if (count($notes) < 8) $notes[] = "Linha $number ignorada (cliente, sabor, tamanho, quantidade ou status inválidos).";
+                $what = trim("$qty × $flavorName $sizeName");
+                if ($clientName === '' || mb_strlen($clientName) > 120 || $flavorName === '' || $sizeName === '' || $qty === false || $status === null) {
+                    $result['skipped']++;
+                    $reasons = [];
+                    if ($clientName === '') $reasons[] = 'cliente vazio';
+                    if ($flavorName === '') $reasons[] = 'sabor vazio';
+                    if ($sizeName === '') $reasons[] = 'tamanho vazio';
+                    if ($qty === false) $reasons[] = 'quantidade inválida (1 a 9999)';
+                    if ($status === null) $reasons[] = 'status desconhecido';
+                    $text = $reasons ? implode(', ', $reasons) : 'dados inválidos';
+                    $note($result, "Linha $number ignorada: $text.");
+                    $show($result, $number, 'invalida', $text, $clientName, $what, 0);
+                    continue;
+                }
+
+                $orderNo = (int) preg_replace('/\D+/', '', (string) ($record['pedido'] ?? ''));
+                if ($orderNo < 1) {
+                    $autoNumber ??= $settings->nextNumber('next_order_no', 'SELECT GREATEST(COALESCE((SELECT MAX(order_no) FROM ctl_orders), 0), COALESCE((SELECT MAX(order_no) FROM ctl_sales), 0))');
+                    $orderNo = $autoNumber;
+                }
+                $orderOwner->execute([$orderNo]);
+                $owner = $orderOwner->fetchColumn();
+                if ($owner !== false && $this->key((string) $owner) !== $this->key($clientName)) {
+                    $result['conflicts']++;
+                    $result['skipped']++;
+                    $note($result, "Linha $number: o pedido #$orderNo já existe para outro cliente ($owner). Não foi sobrescrito.");
+                    $show($result, $number, 'conflito', "pedido #$orderNo já pertence a $owner", $clientName, $what, $orderNo);
                     continue;
                 }
 
@@ -86,35 +120,56 @@ final class PlanilhaService
                 if (!isset($flavors[$flavorKey])) {
                     $pdo->prepare('INSERT INTO ctl_flavors (name) VALUES (?)')->execute([mb_substr($flavorName, 0, 120)]);
                     $flavors[$flavorKey] = (int) $pdo->lastInsertId();
+                    $note($result, "Sabor novo \"$flavorName\" cadastrado.");
                 }
                 $sizeKey = $this->key($sizeName);
                 if (!isset($sizes[$sizeKey])) {
                     $pdo->prepare('INSERT INTO ctl_sizes (name, volume_ml) VALUES (?, 1)')->execute([mb_substr($sizeName, 0, 60)]);
                     $sizes[$sizeKey] = (int) $pdo->lastInsertId();
-                    if (count($notes) < 8) $notes[] = "Tamanho novo \"$sizeName\" criado com volume 1 mL. Ajuste o volume em Produtos para o custo ficar correto.";
+                    $note($result, "Tamanho novo \"$sizeName\" criado com volume 1 mL. Ajuste o volume em Produtos para o custo ficar correto.");
                 }
 
                 $rowLocation = $locations[$this->key((string) ($record['local'] ?? ''))] ?? $locationId;
-                $orderNo = (int) preg_replace('/\D+/', '', (string) ($record['pedido'] ?? ''));
-                if ($orderNo < 1) {
-                    $autoNumber ??= $settings->nextNumber('next_order_no', 'SELECT COALESCE(MAX(order_no), 0) FROM ctl_sales');
-                    $orderNo = $autoNumber;
-                }
                 $price = $status === 'resgate' ? 0.0 : (Money::parse($record['valor'] ?? '') ?? 0.0);
                 $date = $this->dateFrom((string) ($record['data'] ?? ''));
-                $clientId = $clients->findOrCreate($clientName, (string) ($record['telefone'] ?? ''));
+                $clientId = $clients->findOrCreate($clientName, (string) ($record['telefone'] ?? ''), $this->safeEmail((string) ($record['email'] ?? '')));
 
-                $insert->execute([$orderNo, $date, $clientId, $rowLocation, $flavors[$flavorKey], $sizes[$sizeKey], $qty, $price, $status, $userId]);
+                $fingerprint = implode('|', [$orderNo, $clientId, $date, $flavors[$flavorKey], $sizes[$sizeKey], $qty]);
+                $dup->execute([$orderNo, $clientId, $date, $flavors[$flavorKey], $sizes[$sizeKey], $qty]);
+                if (!$allowDuplicates && ($dup->fetchColumn() || isset($seen[$fingerprint]))) {
+                    $result['duplicates']++;
+                    $result['skipped']++;
+                    $show($result, $number, 'duplicada', 'já existe um lançamento igual', $clientName, $what, $orderNo);
+                    continue;
+                }
+                $seen[$fingerprint] = true;
+
+                $headerId = $sales->ensureHeader($orderNo, $clientId, 'importado', $rowLocation, $date, $userId);
+                $paid = $status === 'pago' || in_array($this->key((string) ($record['pago'] ?? '')), ['1', 'sim', 's', 'true'], true) ? 1 : 0;
+                if ($status === 'entregue' && $paid === 1) $status = 'pago';
+                $insert->execute([$orderNo, $headerId, $date, $clientId, $rowLocation, $flavors[$flavorKey], $sizes[$sizeKey], $qty, $price, $status, $paid, $paid ? $date . ' 12:00:00' : null, $userId]);
                 $saleId = (int) $pdo->lastInsertId();
                 if ($adjustStock) {
-                    $sales->syncStock(null, ['id' => $saleId, 'order_no' => $orderNo, 'location_id' => $rowLocation, 'flavor_id' => $flavors[$flavorKey], 'size_id' => $sizes[$sizeKey], 'qty' => $qty, 'status' => $status], $userId);
+                    $sales->syncStock(null, ['id' => $saleId, 'order_no' => $orderNo, 'location_id' => $rowLocation, 'flavor_id' => $flavors[$flavorKey], 'size_id' => $sizes[$sizeKey], 'qty' => $qty, 'status' => $status, 'order_mode' => 'estoque'], $userId);
                 }
                 $highest = max($highest, $orderNo);
-                $imported++;
+                $result['imported']++;
+                $show($result, $number, 'ok', 'será importada', $clientName, $what, $orderNo);
             }
             if ($highest > 0) $settings->ensureAbove('next_order_no', $highest);
-            return ['imported' => $imported, 'skipped' => $skipped, 'notes' => $notes];
-        });
+            if ($dryRun) $pdo->rollBack();
+            else $pdo->commit();
+            return $result;
+        } catch (\Throwable $error) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            throw $error;
+        }
+    }
+
+    private function safeEmail(string $email): string
+    {
+        $email = trim($email);
+        return $email !== '' && filter_var($email, FILTER_VALIDATE_EMAIL) ? $email : '';
     }
 
     /** @return array{imported:int,skipped:int,notes:string[]} */

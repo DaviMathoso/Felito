@@ -3,16 +3,18 @@ declare(strict_types=1);
 
 namespace App\Controllers;
 
-use App\Core\Database;
+use App\Services\CatalogoService;
+use App\Services\OrderService;
 
+/** Vitrine: pronta entrega (estoque real) e encomendas (sob produção), sempre a partir do cadastro do controle. */
 final class CatalogController
 {
     public function index(): void
     {
-        $products = Database::pdo()->query(
-            'SELECT id, name, description, image_path, size_label, price, stock_qty, min_stock, is_featured
-             FROM products WHERE is_active = 1 ORDER BY is_featured DESC, name'
-        )->fetchAll();
-        view('catalog', ['products' => $products]);
+        $store = (new CatalogoService())->storefront();
+        $inCart = [];
+        foreach (\cartItems() as $item) $inCart[$item['key']] = $item['qty'];
+        $deadline = (new OrderService())->deadlines(true, true);
+        \view('catalog', ['store' => $store, 'inCart' => $inCart, 'deadline' => $deadline]);
     }
 }
